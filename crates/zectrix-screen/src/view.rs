@@ -187,6 +187,37 @@ where
     Ok(())
 }
 
+/// Draw `mark` at the right end of a selected (inverted) row `rect`, over whatever is there:
+/// for example "..." on a server screen's row while its press is on the way.
+pub fn draw_row_mark<D, S>(
+    target: &mut D,
+    theme: &Theme<S>,
+    rect: Rectangle,
+    mark: &str,
+) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = BinaryColor>,
+    S: TextRenderer<Color = BinaryColor> + CharacterStyle<Color = BinaryColor> + Clone,
+{
+    let paper = with_color(&theme.text, BinaryColor::Off);
+    let text_w = paper
+        .measure_string(mark, Point::zero(), Baseline::Top)
+        .bounding_box
+        .size
+        .width;
+    let w = (text_w + 2 * theme.pad).min(rect.size.width);
+    let end = rect.top_left.x + rect.size.width as i32;
+    Rectangle::new(
+        Point::new(end - w as i32, rect.top_left.y),
+        Size::new(w, rect.size.height),
+    )
+    .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+    .draw(target)?;
+    let mid = rect.top_left.y + rect.size.height as i32 / 2;
+    right_text(target, mark, end - theme.pad as i32, mid, &paper)?;
+    Ok(())
+}
+
 /// Draw `lines` below the title bar, one per row, for simple information screens.
 pub fn draw_lines<'a, D, S>(
     target: &mut D,
@@ -317,5 +348,30 @@ mod tests {
         // Row 0 is Back (not selected), row 1 is Info (selected).
         assert_eq!(after.get(2, 45), Some(BinaryColor::Off));
         assert_eq!(after.get(2, 85), Some(BinaryColor::On));
+    }
+}
+
+#[cfg(test)]
+mod row_mark_tests {
+    use super::*;
+    use embedded_graphics::mock_display::MockDisplay;
+    use embedded_graphics::mono_font::{MonoTextStyle, ascii::FONT_10X20};
+
+    #[test]
+    fn covers_only_the_right_end_of_the_row() {
+        let theme = Theme::note4(MonoTextStyle::new(&FONT_10X20, BinaryColor::On));
+        let mut d = MockDisplay::<BinaryColor>::new();
+        d.set_allow_overdraw(true);
+        let row = Rectangle::new(Point::new(0, 10), Size::new(60, 24));
+        draw_row_mark(&mut d, &theme, row, "...").unwrap();
+        // 3 x 10 px of text and 10 px of padding on both sides.
+        assert_eq!(
+            d.affected_area(),
+            Rectangle::new(Point::new(10, 10), Size::new(50, 24))
+        );
+        let white = row
+            .points()
+            .filter(|p| d.get_pixel(*p) == Some(BinaryColor::Off));
+        assert!(white.count() > 0, "the mark is visible on the black row");
     }
 }

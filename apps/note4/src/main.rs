@@ -44,6 +44,8 @@ use embassy_time::Timer;
 use embedded_graphics::{
     mono_font::{MonoTextStyle, ascii::FONT_10X20},
     pixelcolor::BinaryColor,
+    prelude::{Point, Size},
+    primitives::Rectangle,
 };
 use esp_hal::{
     clock::CpuClock,
@@ -199,6 +201,8 @@ struct Ui {
     bundle_sel: Option<usize>,
     /// The shown server screen's id when OK on a row does something (`X-Screen`).
     pressable: Option<ScreenId>,
+    /// A press is on the way to the server: its row is marked.
+    pressing: bool,
     /// The home screen: bundle bytes and length (0 = none yet), when it was fetched and
     /// the server's `X-Next-Refresh` with it.
     home: &'static mut [u8; HOME_MAX],
@@ -230,6 +234,15 @@ impl Ui {
                 screen.select(sel, frame, Merge::Always);
             }
             screen.compose(frame);
+            if self.pressing
+                && let Some(r) = self.bundle_sel.and_then(|i| screen.layout().row_rect(i))
+            {
+                let rect = Rectangle::new(
+                    Point::new(r.x.into(), r.y.into()),
+                    Size::new(r.w.into(), r.h.into()),
+                );
+                let _ = view::draw_row_mark(frame, &self.theme, rect, "...");
+            }
             return;
         }
         let t = &self.theme;
@@ -775,6 +788,7 @@ async fn main(spawner: Spawner) -> ! {
         bundle_len: 0,
         bundle_sel: None,
         pressable: None,
+        pressing: false,
         home: HOME_BUF.take(),
         home_len: 0,
         home_at_ms: 0,
@@ -891,6 +905,7 @@ async fn main(spawner: Spawner) -> ! {
                 (Some(row), Some(id)) => fetch_now!(&id, Some(row)),
                 _ => fetch_now!(src),
             };
+            ui.pressing = false;
             ui.loaded(src, result);
             // Presses while loading are dropped.
             buttons = sampler.fresh_buttons(button_cfg);
@@ -935,7 +950,9 @@ async fn main(spawner: Spawner) -> ! {
                     break;
                 }
                 Effect::Press(src, row) => {
-                    // A cursor move just before this press is still to be drawn.
+                    // Mark the row before the request: the answer takes seconds.
+                    ui.pressing = true;
+                    redraw = Some(Update::Change);
                     queued = Some((src, Some(row)));
                     break;
                 }
