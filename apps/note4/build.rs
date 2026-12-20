@@ -43,9 +43,9 @@ fn config() {
     let sep = if url.path.contains('?') { "&" } else { "?" };
 
     let auth = format!("Bearer {key}");
-    let id = format!("{sep}screen={}", "x".repeat(SCREEN_ID_MAX));
+    let id = format!("{sep}screen={}&row=99", "x".repeat(SCREEN_ID_MAX));
     let etag = "x".repeat(zectrix_net::http::ETAG_MAX);
-    let mut headers = vec![("If-None-Match", etag.as_str())];
+    let mut headers = vec![("If-None-Match", etag.as_str()), ("Content-Length", "0")];
     if !key.is_empty() {
         headers.insert(0, ("Authorization", auth.as_str()));
     }

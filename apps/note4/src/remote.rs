@@ -14,6 +14,7 @@ use log::info;
 use mbedtls_rs::Tls;
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use static_cell::StaticCell;
+use zectrix_net::http::Method;
 use zectrix_net::{https, wifi};
 use zectrix_screen::view::Label;
 
@@ -46,7 +47,7 @@ const SCREEN_CA_PEM: &core::ffi::CStr = match core::ffi::CStr::from_bytes_with_n
 const SCREEN_CA_PEM: &core::ffi::CStr = zectrix_net::ISRG_ROOT_X1_PEM;
 
 /// Longest screen id; build.rs sizes the request for it (keep in sync).
-pub const SCREEN_ID_MAX: usize = 24;
+pub const SCREEN_ID_MAX: usize = zectrix_net::http::SCREEN_ID_MAX;
 
 const WIFI_TIMEOUT: Duration = Duration::from_secs(20);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -63,24 +64,55 @@ pub struct Parts {
     pub aes: AES<'static>,
 }
 
+/// A screen bundle in the caller's buffer.
+#[derive(Clone, Debug)]
+pub struct Fetched {
+    pub len: usize,
+    /// `X-Next-Refresh`: when the server wants this screen fetched again.
+    pub next_refresh_s: Option<u32>,
+    /// `X-Screen`: the id to press rows of, when the screen has any to press.
+    pub screen: Option<heapless::String<SCREEN_ID_MAX>>,
+}
+
 pub struct Net {
     stack: embassy_net::Stack<'static>,
+    controller: &'static mut esp_radio::wifi::WifiController<'static>,
     tls: Tls<'static>,
     _hooks: EspHooksGuard<'static>,
     /// For the Network screen: the link, and the last fetch's timings.
     pub link: Label,
     pub last_fetch: Label,
+    /// After a failed fetch: where it stopped and the Wi-Fi state then.
+    pub detail: Label,
 }
 
 impl Net {
-    /// Fetch screen `id` into `body`. Returns the bundle length, or a one-line reason.
-    pub async fn fetch(&mut self, id: &str, body: &mut [u8]) -> Result<usize, Label> {
+    /// Fetch screen `id` into `body`. Returns the bundle length and the server's
+    /// `X-Next-Refresh` (seconds), or a one-line reason.
+    ///
+    /// With `row`, press that row of the screen instead (a `POST`); the answer is the
+    /// resulting screen. It is never repeated after a failure: it may have taken effect.
+    pub async fn fetch(
+        &mut self,
+        id: &str,
+        row: Option<usize>,
+        body: &mut [u8],
+    ) -> Result<Fetched, Label> {
         let mut path: heapless::String<{ zectrix_net::http::REQUEST_MAX }> =
             heapless::String::new();
         if write!(path, "{SCREEN_PATH}{SCREEN_SEP}screen={id}").is_err() || id.len() > SCREEN_ID_MAX
         {
             return Err(reason(format_args!("screen id too long")));
         }
+        let method = match row {
+            Some(row) => {
+                if write!(path, "&row={row}").is_err() {
+                    return Err(reason(format_args!("screen path too long")));
+                }
+                Method::Post
+            }
+            None => Method::Get,
+        };
         let ep = https::Endpoint {
             host: SCREEN_HOST,
             port: SCREEN_PORT,
@@ -90,15 +122,23 @@ impl Net {
         let auth = [("Authorization", SCREEN_AUTH)];
         let headers: &[(&str, &str)] = if SCREEN_KEY.is_empty() { &[] } else { &auth };
         let t = Instant::now();
+        let rx0 = zectrix_net::counting::rx_frames();
+        self.detail.clear();
         let resp = match with_timeout(
             FETCH_TIMEOUT,
-            https::get(self.stack, self.tls.reference(), ep, headers, body),
+            https::send(method, self.stack, self.tls.reference(), ep, headers, body),
         )
         .await
         {
             Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => return Err(reason(format_args!("fetch: {e:?}"))),
-            Err(_) => return Err(reason(format_args!("fetch: timeout"))),
+            Ok(Err(e)) => {
+                self.diagnose(t, rx0);
+                return Err(reason(format_args!("fetch: {e:?}")));
+            }
+            Err(_) => {
+                self.diagnose(t, rx0);
+                return Err(reason(format_args!("fetch: timeout")));
+            }
         };
         info!(
             "screen {id}: {} {} B in {} ms",
@@ -113,11 +153,40 @@ impl Net {
             resp.dns_ms, resp.connect_ms, resp.tls_ms, resp.total_ms
         );
         match resp.head.status {
-            200 => Ok(resp.body_len),
+            200 => Ok(Fetched {
+                len: resp.body_len,
+                next_refresh_s: resp.head.next_refresh_s,
+                screen: resp.head.screen,
+            }),
             400 => Err(reason(format_args!("not on the server yet (400)"))),
             401 => Err(reason(format_args!("server: key rejected (401)"))),
             status => Err(reason(format_args!("server: HTTP {status}"))),
         }
+    }
+}
+
+impl Net {
+    /// Fill `detail` after a failure: the phase the fetch reached, response bytes, radio
+    /// frames received during it, and whether the station is still associated.
+    fn diagnose(&mut self, t: Instant, rx0: u32) {
+        let frames = zectrix_net::counting::rx_frames().wrapping_sub(rx0);
+        let assoc = if self.controller.is_connected() {
+            "assoc"
+        } else {
+            "NOT assoc"
+        };
+        let rssi = self.controller.rssi().unwrap_or(0);
+        let _ = write!(
+            self.detail,
+            "{:?} {}B rx{} {}s {} {}dBm",
+            https::phase(),
+            https::received(),
+            frames,
+            t.elapsed().as_secs(),
+            assoc,
+            rssi
+        );
+        log::warn!("fetch failed: {}", self.detail);
     }
 }
 
@@ -177,10 +246,12 @@ pub async fn start(spawner: Spawner, parts: Parts) -> Result<Net, Label> {
     );
     Ok(Net {
         stack: link.stack,
+        controller: link.controller,
         tls,
         _hooks: hooks,
         link: summary,
         last_fetch: Label::new(),
+        detail: Label::new(),
     })
 }
 

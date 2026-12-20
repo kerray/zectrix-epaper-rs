@@ -1,6 +1,7 @@
-//! HTTPS GET of one resource per connection, over mbedtls-rs and an embassy-net socket.
+//! HTTPS GET (or POST without a body) of one resource per connection, over mbedtls-rs and an embassy-net socket.
 
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use embassy_net::{Stack, dns::DnsQueryType, tcp::TcpSocket};
 use embassy_time::{Duration, Instant};
@@ -14,6 +15,53 @@ use crate::http::{self, HeadError, ResponseHead};
 
 /// Socket idle timeout. The whole fetch is bounded by the caller.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for the TLS close after the body is complete.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How far the current (or last) fetch got. Global, like [`crate::counting`], so a caller
+/// whose timeout cancelled [`get`] can still say where it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Phase {
+    Idle = 0,
+    Dns,
+    Connect,
+    Handshake,
+    Request,
+    Head,
+    Body,
+    Done,
+}
+
+static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
+static RECEIVED: AtomicU32 = AtomicU32::new(0);
+
+/// The phase the current or last fetch reached.
+pub fn phase() -> Phase {
+    match PHASE.load(Ordering::Relaxed) {
+        1 => Phase::Dns,
+        2 => Phase::Connect,
+        3 => Phase::Handshake,
+        4 => Phase::Request,
+        5 => Phase::Head,
+        6 => Phase::Body,
+        7 => Phase::Done,
+        _ => Phase::Idle,
+    }
+}
+
+/// Response bytes (head and body) the current or last fetch received.
+pub fn received() -> u32 {
+    RECEIVED.load(Ordering::Relaxed)
+}
+
+fn enter(p: Phase) {
+    PHASE.store(p as u8, Ordering::Relaxed);
+}
+
+fn got(n: usize) {
+    RECEIVED.fetch_add(n as u32, Ordering::Relaxed);
+}
 
 /// What to fetch and whom to trust.
 #[derive(Clone, Copy, Debug)]
@@ -58,11 +106,7 @@ pub enum FetchError {
     BodyTooLarge,
 }
 
-/// `GET https://{host}:{port}{path}`. The server is verified against `ep.ca_pem`.
-///
-/// `extra` headers are sent as is (e.g. `If-None-Match`, `Authorization`); they must not
-/// contain CR or LF (see [`http::write_get`]). The whole request must fit
-/// [`http::REQUEST_MAX`] bytes, or the fetch fails with [`FetchError::Request`].
+/// [`send`] with `GET`.
 pub async fn get(
     stack: Stack<'_>,
     tls: TlsReference<'_>,
@@ -70,7 +114,25 @@ pub async fn get(
     extra: &[(&str, &str)],
     body: &mut [u8],
 ) -> Result<Response, FetchError> {
+    send(http::Method::Get, stack, tls, ep, extra, body).await
+}
+
+/// `{method} https://{host}:{port}{path}`; the response goes to `body`. The server is verified against `ep.ca_pem`.
+///
+/// `extra` headers are sent as is (e.g. `If-None-Match`, `Authorization`); they must not
+/// contain CR or LF (see [`http::write_request`]). The whole request must fit
+/// [`http::REQUEST_MAX`] bytes, or the fetch fails with [`FetchError::Request`].
+pub async fn send(
+    method: http::Method,
+    stack: Stack<'_>,
+    tls: TlsReference<'_>,
+    ep: Endpoint<'_>,
+    extra: &[(&str, &str)],
+    body: &mut [u8],
+) -> Result<Response, FetchError> {
     let t0 = Instant::now();
+    RECEIVED.store(0, Ordering::Relaxed);
+    enter(Phase::Dns);
     let host = ep.host;
     let host_str = host.to_str().map_err(|_| FetchError::BadHost)?;
 
@@ -85,6 +147,7 @@ pub async fn get(
     let mut tx = [0u8; 1024];
     let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
     socket.set_timeout(Some(SOCKET_TIMEOUT));
+    enter(Phase::Connect);
     socket
         .connect((ip, ep.port))
         .await
@@ -99,12 +162,14 @@ pub async fn get(
     });
     let mut session = Session::new(tls, &mut socket, &config).map_err(FetchError::TlsSetup)?;
     let t_tls = Instant::now();
+    enter(Phase::Handshake);
     session.connect().await.map_err(FetchError::Handshake)?;
     let tls_ms = t_tls.elapsed().as_millis() as u32;
 
     let mut request: heapless::String<{ http::REQUEST_MAX }> = heapless::String::new();
-    http::write_get(&mut request, host_str, ep.port, ep.path, extra)
+    http::write_request(&mut request, method, host_str, ep.port, ep.path, extra)
         .map_err(|_| FetchError::Request)?;
+    enter(Phase::Request);
     session
         .write_all(request.as_bytes())
         .await
@@ -113,6 +178,7 @@ pub async fn get(
     // Read until the end of the head; whatever follows it is the start of the body.
     let mut head_buf = [0u8; 1024];
     let mut filled = 0;
+    enter(Phase::Head);
     let head_end = loop {
         if filled == head_buf.len() {
             return Err(FetchError::Head(HeadError::TooLarge));
@@ -124,6 +190,7 @@ pub async fn get(
         if n == 0 {
             return Err(FetchError::Truncated);
         }
+        got(n);
         filled += n;
         if let Some(end) = http::head_len(&head_buf[..filled]) {
             break end;
@@ -137,6 +204,7 @@ pub async fn get(
     }
     body[..early].copy_from_slice(&head_buf[head_end..filled]);
     let mut body_len = early;
+    enter(Phase::Body);
     let want = head.content_length;
     if want.is_some_and(|w| w > body.len()) {
         return Err(FetchError::BodyTooLarge);
@@ -160,10 +228,13 @@ pub async fn get(
         if n == 0 {
             break;
         }
+        got(n);
         body_len += n;
     }
-    // Best effort: the server closes the connection anyway.
-    let _ = session.close().await;
+    enter(Phase::Done);
+    // Best effort and bounded: the body is complete, and a peer that never answers the
+    // close must not turn a finished fetch into a caller's timeout.
+    let _ = embassy_time::with_timeout(CLOSE_TIMEOUT, session.close()).await;
 
     let total_ms = t0.elapsed().as_millis() as u32;
     info!(

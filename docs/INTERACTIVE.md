@@ -163,7 +163,13 @@ leftmost pixel, top line first, `w/8` bytes per line.
     rectangle or `selected`, a short or long body) and keeps the current screen.
 
   A full-width 40 px row strip is 2,000 B, so a 10-row list is about 35 KB in total.
-- `POST <base>/event` with `{"screen":…, "row":…, "action":"ok"}` → one of:
+- **Pressing a row (implemented):** a screen whose rows do something is sent with
+  `X-Screen: <id>` (letters, digits, `_`, `-`; at most 24). OK on row `n` then sends
+  `POST <base>/screen?device=note4&screen=<id>&row=<n>` with an empty body, where `n` is the
+  bundle's row index. The answer is a whole new bundle, possibly of another screen (its own
+  `X-Screen` says which). The device never repeats a failed press, because it may have
+  taken effect. Without `X-Screen`, OK goes back to the menu. Up held always goes back.
+- *Planned, with patches:* `POST <base>/event` with `{"screen":…, "row":…, "action":"ok"}` → one of:
   - `200` + a new screen bundle;
   - `200` + `application/x-note4-patch`:
 

@@ -1,13 +1,20 @@
-//! NOTE4 (black/white) firmware: an on-device menu driven by the three buttons.
+//! NOTE4 (black/white) firmware: a home screen from the server and an on-device menu
+//! driven by the three buttons.
 //!
-//! * Reset or OK wakes it into the menu ([`zectrix_screen::menu`]). Up/Down move, OK opens
+//! * **Home:** after a reset the device fetches the `home` screen (the weather board with
+//!   the next events, rendered by the server) and shows it; OK opens the menu, and the
+//!   menu's Home row or Up held on the root menu goes back. Before sleeping, home is
+//!   drawn again with a full refresh, so it stays on the panel; the device then wakes on
+//!   the server's `X-Next-Refresh` (clamped to 5 min .. 12 h) to refresh it without
+//!   starting the menu. OK wakes it straight into the menu.
+//! * The menu ([`zectrix_screen::menu`]): Up/Down move, OK opens
 //!   a submenu or runs the item, every submenu has a Back row on top, Up held goes back.
 //! * Each change is one partial refresh of whatever changed ([`zectrix_screen::Presenter`];
 //!   ~0.8 s on the NOTE4), with a full refresh after 16 partials. Up/Down act on press.
 //! * Presses made during a refresh are logged ([`input`]) and applied together afterwards,
 //!   then shown with one refresh: three quick Downs cost two refreshes, not three.
-//! * After 60 s without a press the device shows a sleep screen (full refresh) and goes to
-//!   deep sleep; OK wakes it.
+//! * After 60 s without a press the device goes to deep sleep, showing home (or, without a
+//!   server or a home screen, a sleep screen); OK wakes it.
 //! * Down held 3 s switches it off (the power latch is released; on USB power it sleeps
 //!   instead).
 //!
@@ -47,7 +54,7 @@ use esp_hal::{
         Mode as SpiMode,
         master::{Config as SpiConfig, Spi},
     },
-    time::{Instant, Rate},
+    time::{Duration, Instant, Rate},
     timer::timg::TimerGroup,
 };
 use input::{ButtonDelay, Sampler, now_ms};
@@ -74,6 +81,28 @@ static SAMPLER: StaticCell<Sampler> = StaticCell::new();
 /// The last screen bundle from the server (a 10-row list is about 35 KB).
 static BUNDLE: ConstStaticCell<[u8; BUNDLE_MAX]> = ConstStaticCell::new([0; BUNDLE_MAX]);
 const BUNDLE_MAX: usize = 40 * 1024;
+/// The home screen, kept apart from [`BUNDLE`] so opening a list does not lose it
+/// (a frame-only bundle is 15 008 bytes).
+static HOME_BUF: ConstStaticCell<[u8; HOME_MAX]> = ConstStaticCell::new([0; HOME_MAX]);
+const HOME_MAX: usize = 15 * 1024;
+/// The default screen.
+const HOME: Source = Source {
+    id: "home",
+    title: "ZECTRIX NOTE4",
+};
+/// Home older than this is fetched again before sleep.
+const HOME_STALE_MS: u64 = 5 * 60 * 1000;
+/// Timed wakes to refresh home: the server's `X-Next-Refresh`, else these.
+const DEFAULT_SLEEP_S: u32 = 30 * 60;
+const RETRY_SLEEP_S: u32 = 15 * 60;
+const MIN_SLEEP_S: u32 = 5 * 60;
+const MAX_SLEEP_S: u32 = 12 * 3600;
+
+/// A server screen id, for pressing its rows.
+type ScreenId = heapless::String<24>;
+
+/// A fetched bundle's length, `X-Next-Refresh` and `X-Screen`, or why it failed.
+type FetchResult = Result<(usize, Option<u32>, Option<ScreenId>), Label>;
 
 /// Partial refreshes before a full one. Ghosting was hard to see after many more.
 const MAX_PARTIALS: u16 = 16;
@@ -82,6 +111,8 @@ const BUTTON_POLL_MS: u32 = 10;
 /// What a menu item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    /// Back to the home screen (fetched if there is none yet).
+    Home,
     Open(View),
     /// Fetch a screen from the server.
     Fetch(Source),
@@ -103,6 +134,8 @@ enum View {
     Info,
     Network,
     ButtonTest,
+    /// The home screen in [`Ui::home`].
+    Home,
     /// The bundle in [`Ui::bundle`].
     Server(Source),
     Loading(Source),
@@ -133,6 +166,7 @@ static SYSTEM: Menu<Action> = Menu::new(
 static ROOT: Menu<Action> = Menu::new(
     "ZECTRIX NOTE4",
     &[
+        Item::action("Home", Action::Home),
         Item::action("Lights", fetch("lights", "Lights")),
         Item::action("Calendar", fetch("calendar", "Calendar")),
         Item::action("Weather", fetch("weather", "Weather")),
@@ -163,8 +197,18 @@ struct Ui {
     bundle: &'static mut [u8; BUNDLE_MAX],
     bundle_len: usize,
     bundle_sel: Option<usize>,
+    /// The shown server screen's id when OK on a row does something (`X-Screen`).
+    pressable: Option<ScreenId>,
+    /// The home screen: bundle bytes and length (0 = none yet), when it was fetched and
+    /// the server's `X-Next-Refresh` with it.
+    home: &'static mut [u8; HOME_MAX],
+    home_len: usize,
+    home_at_ms: u64,
+    next_refresh_s: Option<u32>,
     /// Why the last server screen failed.
     error: Label,
+    /// Second line of a failed fetch: phase, bytes, Wi-Fi state (remote::Net::detail).
+    error_detail: Label,
     /// The previous run's panic message, shown once at boot.
     crash: Option<heapless::String<120>>,
     /// The Network screen's lines, kept up to date by the main loop.
@@ -173,6 +217,12 @@ struct Ui {
 
 impl Ui {
     fn draw(&mut self, frame: &mut MonoFrame, status: &Status) {
+        if let Some(View::Home) = self.view
+            && let Ok(screen) = Screen::new(&mut self.home[..self.home_len])
+        {
+            screen.compose(frame);
+            return;
+        }
         if let Some(View::Server(_)) = self.view
             && let Ok(mut screen) = Screen::new(&mut self.bundle[..self.bundle_len])
         {
@@ -252,8 +302,9 @@ impl Ui {
             View::Failed(src) | View::Server(src) => {
                 let _ = lines[0].push_str("Could not load:");
                 let _ = lines[1].push_str(&self.error);
-                let _ = write!(lines[2], "free heap {} KB", esp_alloc::HEAP.free() / 1024);
-                let _ = lines[3].push_str("OK: back");
+                let _ = lines[2].push_str(&self.error_detail);
+                let _ = write!(lines[3], "free heap {} KB", esp_alloc::HEAP.free() / 1024);
+                let _ = lines[4].push_str("OK: back");
                 src.title
             }
             View::Network => {
@@ -274,6 +325,12 @@ impl Ui {
                     }
                 }
                 let _ = lines[5].push_str("OK: menu");
+                "ZECTRIX NOTE4"
+            }
+            // Only when the home bundle does not parse (drawn above otherwise).
+            View::Home => {
+                let _ = lines[0].push_str("No home screen.");
+                let _ = lines[1].push_str("OK opens the menu.");
                 "ZECTRIX NOTE4"
             }
             View::Asleep => {
@@ -309,6 +366,8 @@ enum Effect {
     None,
     Redraw(Update),
     Fetch(Source),
+    /// Press this row of the shown server screen.
+    Press(Source, usize),
     Lab,
     FullRefresh,
     Sleep,
@@ -320,15 +379,33 @@ impl Ui {
         if event == Event::Off {
             return Effect::Off;
         }
+        // Home: OK opens the menu (at its root), nothing else does anything.
+        if let Some(View::Home) = self.view {
+            return match event {
+                Event::Select => {
+                    self.view = None;
+                    self.nav = Nav::new(&ROOT, self.theme.rows_per_page());
+                    Effect::Redraw(Update::NewScreen)
+                }
+                _ => Effect::None,
+            };
+        }
+        // Up held on the root menu goes home.
+        if self.view.is_none() && event == Event::Back && self.nav.depth() == 1 {
+            return self.go_home();
+        }
         if let Some(View::Server(src)) = self.view {
             return match event {
                 Event::Up | Event::Down => {
                     self.move_server(event == Event::Down);
                     Effect::Redraw(Update::Change)
                 }
-                // OK reloads; actions on rows come with the event endpoint.
-                Event::Select => Effect::Fetch(src),
-                Event::Back => {
+                // Rows the server acts on: OK presses the row, Up held goes back.
+                Event::Select if self.pressable.is_some() && self.bundle_sel.is_some() => {
+                    Effect::Press(src, self.bundle_sel.unwrap_or_default())
+                }
+                // Otherwise OK goes back, like on the local screens.
+                Event::Select | Event::Back => {
                     self.view = None;
                     Effect::Redraw(Update::NewScreen)
                 }
@@ -358,6 +435,7 @@ impl Ui {
             };
         }
         match self.nav.handle(event) {
+            Outcome::Activate(Action::Home) => self.go_home(),
             Outcome::Activate(Action::Open(view)) => {
                 self.view = Some(view);
                 Effect::Redraw(Update::NewScreen)
@@ -399,17 +477,70 @@ impl Ui {
     }
 
     /// The result of a fetch: show the bundle, or why it failed.
-    fn loaded(&mut self, src: Source, result: Result<usize, Label>) {
-        match result.and_then(|len| match Layout::parse(&self.bundle[..len]) {
-            Ok(layout) => Ok((len, layout)),
-            Err(e) => {
+    /// Show home, or fetch it when there is none yet.
+    fn go_home(&mut self) -> Effect {
+        if self.home_len == 0 {
+            return Effect::Fetch(HOME);
+        }
+        self.view = Some(View::Home);
+        Effect::Redraw(Update::NewScreen)
+    }
+
+    /// The result of a home fetch (into [`Ui::bundle`], the scratch buffer): on success
+    /// copy it to [`Ui::home`] and show it. On failure the last good home is kept.
+    fn home_loaded(&mut self, result: FetchResult) -> bool {
+        let checked = result.and_then(|(len, next, _)| {
+            if len > self.home.len() {
                 let mut why = Label::new();
-                let _ = write!(why, "bad screen: {e:?}");
-                Err(why)
+                let _ = write!(why, "home too large: {len} B");
+                return Err(why);
             }
-        }) {
-            Ok((len, layout)) => {
+            match Layout::parse(&self.bundle[..len]) {
+                Ok(_) => Ok((len, next)),
+                Err(e) => {
+                    let mut why = Label::new();
+                    let _ = write!(why, "bad screen: {e:?}");
+                    Err(why)
+                }
+            }
+        });
+        // The scratch buffer no longer holds a list screen.
+        self.bundle_len = 0;
+        match checked {
+            Ok((len, next)) => {
+                self.home[..len].copy_from_slice(&self.bundle[..len]);
+                self.home_len = len;
+                self.home_at_ms = now_ms();
+                self.next_refresh_s = next;
+                self.view = Some(View::Home);
+                true
+            }
+            Err(why) => {
+                self.error = why;
+                self.view = Some(View::Failed(HOME));
+                false
+            }
+        }
+    }
+
+    fn loaded(&mut self, src: Source, result: FetchResult) {
+        if src == HOME {
+            self.home_loaded(result);
+            return;
+        }
+        match result.and_then(
+            |(len, _, screen)| match Layout::parse(&self.bundle[..len]) {
+                Ok(layout) => Ok((len, screen, layout)),
+                Err(e) => {
+                    let mut why = Label::new();
+                    let _ = write!(why, "bad screen: {e:?}");
+                    Err(why)
+                }
+            },
+        ) {
+            Ok((len, screen, layout)) => {
                 self.bundle_len = len;
+                self.pressable = screen;
                 self.bundle_sel =
                     (!layout.selectable().is_empty()).then(|| layout.initial_selected());
                 self.view = Some(View::Server(src));
@@ -563,11 +694,12 @@ async fn main(spawner: Spawner) -> ! {
     let mut net_up_ms = now_ms();
     #[cfg(not(screen_server))]
     let _ = spawner;
-    // The only other wake source is the timer, which this firmware does not set.
+    // OK or the timer (set to refresh home while asleep); empty after a reset.
     let cause = esp_hal::system::wakeup_cause();
-    let woke_by_ok = !cause.is_empty() && !cause.contains(WakeupSource::Timer);
+    let timer_wake = cause.contains(WakeupSource::Timer);
+    let woke_by_ok = !cause.is_empty() && !timer_wake;
     info!(
-        "NOTE4 firmware {} (OK wake {woke_by_ok})",
+        "NOTE4 firmware {} (OK wake {woke_by_ok}, timer wake {timer_wake})",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -642,13 +774,103 @@ async fn main(spawner: Spawner) -> ! {
         bundle: BUNDLE.take(),
         bundle_len: 0,
         bundle_sel: None,
+        pressable: None,
+        home: HOME_BUF.take(),
+        home_len: 0,
+        home_at_ms: 0,
+        next_refresh_s: None,
         error: Label::new(),
+        error_detail: Label::new(),
         crash: crashed,
         net_lines: Default::default(),
     };
     if let Some(msg) = &ui.crash {
         error!("previous run panicked: {msg}");
         ui.view = Some(View::Crashed);
+    }
+
+    // Fetch a screen (or press a row of it) into `ui.bundle`, starting Wi-Fi first if it
+    // is not up yet.
+    macro_rules! fetch_now {
+        ($src:expr) => {
+            fetch_now!($src.id, None)
+        };
+        ($id:expr, $row:expr) => {{
+            let id: &str = $id;
+            let row: Option<usize> = $row;
+            ui.error_detail.clear();
+            #[cfg(screen_server)]
+            let result: FetchResult = {
+                if let NetState::Starting = net {
+                    net = NetState::from(net_start.as_mut().await);
+                    #[allow(unused_assignments, reason = "read only by the menu loop")]
+                    {
+                        net_up_ms = now_ms();
+                    }
+                }
+                match &mut net {
+                    NetState::Up(n) => {
+                        let r = n
+                            .fetch(id, row, &mut ui.bundle[..])
+                            .await
+                            .map(|f| (f.len, f.next_refresh_s, f.screen));
+                        ui.error_detail = n.detail.clone();
+                        r
+                    }
+                    NetState::Failed(why) => Err(why.clone()),
+                    NetState::Starting => unreachable!("awaited above"),
+                }
+            };
+            #[cfg(not(screen_server))]
+            let result: FetchResult = {
+                let _ = (id, row);
+                let mut why = Label::new();
+                let _ = why.push_str("no server configured");
+                Err(why)
+            };
+            result
+        }};
+    }
+
+    // A timed wake only refreshes home: fetch, one full refresh, sleep again. A failed
+    // fetch leaves the panel as it is and tries again later.
+    if timer_wake && ui.crash.is_none() && cfg!(screen_server) {
+        let ok = {
+            let result = fetch_now!(HOME);
+            ui.home_loaded(result)
+        };
+        let sleep_s = if ok {
+            if let Err(e) = epd.power_on() {
+                error!("panel power: {e:?}");
+            }
+            ui.draw(frame, &status);
+            if let Err(e) = ui.presenter.full(&mut epd, frame, shadow) {
+                error!("display: {e:?}");
+            }
+            let _ = epd.power_off();
+            ui.next_refresh_s.unwrap_or(DEFAULT_SLEEP_S)
+        } else {
+            warn!("home refresh failed: {} {}", ui.error, ui.error_detail);
+            RETRY_SLEEP_S
+        };
+        let (_spi, _cs, _dc, _rst, _busy, mut rail, _delay) = epd.release();
+        power::hold_through_sleep(&mut rail);
+        led.set_high(); // off
+        let sleep_s = sleep_s.clamp(MIN_SLEEP_S, MAX_SLEEP_S);
+        info!("home refreshed: {ok}; sleeping {sleep_s} s");
+        power::deep_sleep(
+            p.LPWR,
+            &mut sampler.ok_mut(),
+            Some(Duration::from_secs(sleep_s.into())),
+        )
+    }
+
+    // After a reset, start on home. OK wakes go straight to the menu: home is already
+    // on the panel from before the sleep.
+    let mut queued: Option<(Source, Option<usize>)> = None;
+    if !woke_by_ok && ui.crash.is_none() && cfg!(screen_server) {
+        ui.view = Some(View::Loading(HOME));
+        queued = Some((HOME, None));
     }
 
     // Buttons held at start (OK that woke us, Down that switched us on) count only after
@@ -662,6 +884,23 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut session = Session::with_default(now_ms());
     let off = loop {
+        // A fetch asked for by the last event (or the start on home): the loading screen
+        // is already shown. A pressed row keeps its screen until the answer is there.
+        if let Some((src, row)) = queued.take() {
+            let result = match (row, ui.pressable.clone()) {
+                (Some(row), Some(id)) => fetch_now!(&id, Some(row)),
+                _ => fetch_now!(src),
+            };
+            ui.loaded(src, result);
+            // Presses while loading are dropped.
+            buttons = sampler.fresh_buttons(button_cfg);
+            session.touch(now_ms());
+            #[cfg(screen_server)]
+            {
+                ui.net_lines = net_lines(&net, net_up_ms);
+            }
+            show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
+        }
         sampler.drain(&mut buttons);
         ui.levels = sampler.levels();
         let t = now_ms();
@@ -689,30 +928,15 @@ async fn main(spawner: Spawner) -> ! {
                 }
                 Effect::Fetch(src) => {
                     ui.view = Some(View::Loading(src));
+                    ui.error_detail.clear();
                     show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
-                    #[cfg(screen_server)]
-                    {
-                        if let NetState::Starting = net {
-                            net = NetState::from(net_start.as_mut().await);
-                            net_up_ms = now_ms();
-                        }
-                        let result = match &mut net {
-                            NetState::Up(n) => n.fetch(src.id, &mut ui.bundle[..]).await,
-                            NetState::Failed(why) => Err(why.clone()),
-                            NetState::Starting => unreachable!("awaited above"),
-                        };
-                        ui.loaded(src, result);
-                    }
-                    #[cfg(not(screen_server))]
-                    {
-                        let mut why = Label::new();
-                        let _ = why.push_str("no server configured");
-                        ui.loaded(src, Err(why));
-                    }
-                    // Presses while loading are dropped.
-                    buttons = sampler.fresh_buttons(button_cfg);
-                    session.touch(now_ms());
-                    redraw = Some(Update::NewScreen);
+                    queued = Some((src, None));
+                    redraw = None;
+                    break;
+                }
+                Effect::Press(src, row) => {
+                    // A cursor move just before this press is still to be drawn.
+                    queued = Some((src, Some(row)));
                     break;
                 }
                 Effect::Lab => {
@@ -779,13 +1003,47 @@ async fn main(spawner: Spawner) -> ! {
         Timer::after_millis(BUTTON_POLL_MS.into()).await;
     };
 
-    // Last screen: a clean full refresh, so the image stays sharp while asleep. No more
-    // networking follows, so the battery can be read.
+    // Last screen: home (fetched again if it is stale), else the sleep screen, with a
+    // clean full refresh so the image stays sharp while asleep. Then wake on the
+    // server's X-Next-Refresh to refresh home.
+    let mut sleep_s: Option<u32> = None;
+    if !off && cfg!(screen_server) {
+        #[cfg(screen_server)]
+        let net_ok = !matches!(net, NetState::Failed(_));
+        #[cfg(not(screen_server))]
+        let net_ok = false;
+        let stale = ui.home_len == 0 || now_ms() - ui.home_at_ms > HOME_STALE_MS;
+        if stale && net_ok {
+            let result = fetch_now!(HOME);
+            ui.home_loaded(result);
+        }
+        let fresh = ui.home_len > 0 && now_ms() - ui.home_at_ms <= HOME_STALE_MS;
+        sleep_s = Some(if fresh {
+            let waited = ((now_ms() - ui.home_at_ms) / 1000) as u32;
+            ui.next_refresh_s
+                .unwrap_or(DEFAULT_SLEEP_S)
+                .saturating_sub(waited)
+        } else {
+            RETRY_SLEEP_S
+        });
+    }
+    // No more networking follows, so the battery can be read.
     status = read_status(&mut battery, true);
-    ui.view = Some(if off { View::Off } else { View::Asleep });
-    ui.draw(frame, &status);
-    if let Err(e) = ui.presenter.full(&mut epd, frame, shadow) {
-        error!("display: {e:?}");
+    let last = if off {
+        View::Off
+    } else if ui.home_len > 0 {
+        View::Home
+    } else {
+        View::Asleep
+    };
+    // Home already on the panel after a full refresh: nothing to redraw.
+    let clean = ui.view == Some(View::Home) && !ui.presenter.policy().full_before_sleep();
+    ui.view = Some(last);
+    if !(last == View::Home && clean) {
+        ui.draw(frame, &status);
+        if let Err(e) = ui.presenter.full(&mut epd, frame, shadow) {
+            error!("display: {e:?}");
+        }
     }
     let _ = epd.power_off();
     let (_spi, _cs, _dc, _rst, _busy, mut rail, _delay) = epd.release();
@@ -803,6 +1061,13 @@ async fn main(spawner: Spawner) -> ! {
         delay.delay_millis(500);
         warn!("still powered (USB?), sleeping instead");
     }
-    info!("sleeping; OK wakes");
-    power::deep_sleep(p.LPWR, &mut sampler.ok_mut(), None)
+    let timeout = sleep_s.map(|s| {
+        let s = s.clamp(MIN_SLEEP_S, MAX_SLEEP_S);
+        info!("sleeping {s} s; OK wakes");
+        Duration::from_secs(s.into())
+    });
+    if timeout.is_none() {
+        info!("sleeping; OK wakes");
+    }
+    power::deep_sleep(p.LPWR, &mut sampler.ok_mut(), timeout)
 }

@@ -1,6 +1,6 @@
 //! Minimal HTTP/1.1 client pieces for fetching one resource per connection.
 //!
-//! The device only ever does `GET` with `Connection: close`, so this module only needs to
+//! The device only does `GET`, and `POST` without a body, with `Connection: close`, so this module only needs to
 //! write a request and parse a response head. The body is either `Content-Length` bytes or
 //! everything up to the close. The request line says HTTP/1.0 (with a `Host` header), so a
 //! conforming server never answers with chunked transfer encoding; if one does anyway,
@@ -15,6 +15,9 @@ pub const REQUEST_MAX: usize = 768;
 
 /// Longest ETag we keep. Longer ones are treated as absent (the frame is then always shown).
 pub const ETAG_MAX: usize = 64;
+
+/// Longest screen id accepted in `X-Screen`.
+pub const SCREEN_ID_MAX: usize = 24;
 
 /// Things that can go wrong while parsing a response head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +43,9 @@ pub struct ResponseHead {
     pub etag: Option<heapless::String<ETAG_MAX>>,
     /// `X-Next-Refresh: <seconds>`, the server's choice of when to wake next.
     pub next_refresh_s: Option<u32>,
+    /// `X-Screen: <id>`: the screen in the body, when its rows can be pressed. Only letters,
+    /// digits, `_` and `-` (it goes into a request path); anything else is ignored.
+    pub screen: Option<heapless::String<SCREEN_ID_MAX>>,
     /// `Content-Type` starts with `application/octet-stream`.
     pub octet_stream: bool,
 }
@@ -86,12 +92,14 @@ pub fn parse_https_url(url: &str) -> Option<HttpsUrl<'_>> {
     Some(HttpsUrl { host, port, path })
 }
 
-/// Write a `GET` request into `out`. `extra` headers are written verbatim, one per entry,
-/// for example `("If-None-Match", "\"abc\"")` or `("Authorization", "Bearer …")`.
-/// The `Host` header carries the port only when it is not 443.
-///
-/// Nothing is escaped: callers must make sure `host`, `path` and the header names and
-/// values contain no CR or LF (or other control characters), or they could inject headers.
+/// The request methods the device uses. `Post` has an empty body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+/// [`write_request`] with [`Method::Get`].
 pub fn write_get<const N: usize>(
     out: &mut heapless::String<N>,
     host: &str,
@@ -99,7 +107,28 @@ pub fn write_get<const N: usize>(
     path: &str,
     extra: &[(&str, &str)],
 ) -> core::fmt::Result {
-    write!(out, "GET {path} HTTP/1.0\r\nHost: {host}")?;
+    write_request(out, Method::Get, host, port, path, extra)
+}
+
+/// Write a request into `out`. `extra` headers are written verbatim, one per entry,
+/// for example `("If-None-Match", "\"abc\"")` or `("Authorization", "Bearer …")`.
+/// The `Host` header carries the port only when it is not 443.
+///
+/// Nothing is escaped: callers must make sure `host`, `path` and the header names and
+/// values contain no CR or LF (or other control characters), or they could inject headers.
+pub fn write_request<const N: usize>(
+    out: &mut heapless::String<N>,
+    method: Method,
+    host: &str,
+    port: u16,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> core::fmt::Result {
+    let verb = match method {
+        Method::Get => "GET",
+        Method::Post => "POST",
+    };
+    write!(out, "{verb} {path} HTTP/1.0\r\nHost: {host}")?;
     if port != 443 {
         write!(out, ":{port}")?;
     }
@@ -111,6 +140,10 @@ pub fn write_get<const N: usize>(
     )?;
     out.push_str("Accept-Encoding: identity\r\nConnection: close\r\n")
         .map_err(|_| core::fmt::Error)?;
+    if method == Method::Post {
+        out.push_str("Content-Length: 0\r\n")
+            .map_err(|_| core::fmt::Error)?;
+    }
     for (name, value) in extra {
         write!(out, "{name}: {value}\r\n")?;
     }
@@ -160,6 +193,11 @@ pub fn parse_head(head: &[u8]) -> Result<ResponseHead, HeadError> {
             head.etag = heapless::String::try_from(value).ok();
         } else if name.eq_ignore_ascii_case("x-next-refresh") {
             head.next_refresh_s = value.parse().ok();
+        } else if name.eq_ignore_ascii_case("x-screen") {
+            let safe = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            head.screen = (!value.is_empty() && value.bytes().all(safe))
+                .then(|| heapless::String::try_from(value).ok())
+                .flatten();
         } else if name.eq_ignore_ascii_case("content-type") {
             head.octet_stream = value
                 .get(..24)
@@ -207,6 +245,30 @@ mod tests {
         let mut s: heapless::String<256> = heapless::String::new();
         write_get(&mut s, "example.com", 8443, "/", &[]).unwrap();
         assert!(s.starts_with("GET / HTTP/1.0\r\nHost: example.com:8443\r\n"));
+    }
+
+    #[test]
+    fn writes_post_without_body() {
+        let mut s: heapless::String<256> = heapless::String::new();
+        write_request(&mut s, Method::Post, "example.com", 443, "/s?row=1", &[]).unwrap();
+        assert!(s.starts_with("POST /s?row=1 HTTP/1.0\r\n"));
+        assert!(s.contains("\r\nContent-Length: 0\r\n"));
+        let mut s: heapless::String<256> = heapless::String::new();
+        write_get(&mut s, "example.com", 443, "/", &[]).unwrap();
+        assert!(!s.contains("Content-Length"));
+    }
+
+    #[test]
+    fn screen_id_must_be_safe_in_a_path() {
+        let id = |v: &str| {
+            parse_head(std::format!("HTTP/1.1 200 OK\r\nX-Screen: {v}\r\n\r\n").as_bytes())
+                .unwrap()
+                .screen
+        };
+        assert_eq!(id("lights_2").as_deref(), Some("lights_2"));
+        for bad in ["", "a b", "a&row=1", "a/../b", "abcdefghijklmnopqrstuvwxyz"] {
+            assert_eq!(id(bad), None, "{bad}");
+        }
     }
 
     #[test]
