@@ -541,6 +541,12 @@ impl Ui {
             self.home_loaded(result);
             return;
         }
+        if let Ok((0, _, _)) = result {
+            self.bundle_len = 0;
+            self.pressable = None;
+            self.view = None;
+            return;
+        }
         match result.and_then(
             |(len, _, screen)| match Layout::parse(&self.bundle[..len]) {
                 Ok(layout) => Ok((len, screen, layout)),

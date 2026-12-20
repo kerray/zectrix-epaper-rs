@@ -357,37 +357,45 @@ async fn fetch_frame(
     st: &mut state::State,
     r: &mut Report,
 ) -> Outcome {
-    let link =
-        match wifi::connect(spawner, wifi_periph, WIFI_SSID, WIFI_PASSWORD, WIFI_TIMEOUT).await {
-            Ok(link) => link,
-            Err(wifi::WifiError::Associate(sv)) => {
-                let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: no join x{}", sv.attempts);
-                let _ = match sv.best {
-                    Some((ch, rssi, _)) => write!(r.ip, "seen x{} ch{ch} {rssi} dBm", sv.matches),
-                    None => write!(r.ip, "not in scan ({} APs seen)", sv.total),
-                };
-                if let Some(reason) = sv.last_reason {
-                    let _ = write!(r.detail, "reason {reason:?}");
-                }
-                return Outcome::Failed;
+    let link = match wifi::connect(
+        spawner,
+        wifi_periph,
+        WIFI_SSID,
+        WIFI_PASSWORD,
+        WIFI_TIMEOUT,
+        None,
+    )
+    .await
+    {
+        Ok(link) => link,
+        Err(wifi::WifiError::Associate(sv)) => {
+            let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: no join x{}", sv.attempts);
+            let _ = match sv.best {
+                Some((ch, rssi, _)) => write!(r.ip, "seen x{} ch{ch} {rssi} dBm", sv.matches),
+                None => write!(r.ip, "not in scan ({} APs seen)", sv.total),
+            };
+            if let Some(reason) = sv.last_reason {
+                let _ = write!(r.detail, "reason {reason:?}");
             }
-            Err(wifi::WifiError::Dhcp(sv)) => {
-                let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: joined, no DHCP");
-                let _ = write!(
-                    r.ip,
-                    "{} dBm link {} rx {} tx {}",
-                    sv.rssi.unwrap_or(0),
-                    sv.link_up,
-                    zectrix_net::counting::rx_frames(),
-                    zectrix_net::counting::tx_frames()
-                );
-                return Outcome::Failed;
-            }
-            Err(e) => {
-                let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: {e:?}");
-                return Outcome::Failed;
-            }
-        };
+            return Outcome::Failed;
+        }
+        Err(wifi::WifiError::Dhcp(sv)) => {
+            let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: joined, no DHCP");
+            let _ = write!(
+                r.ip,
+                "{} dBm link {} rx {} tx {}",
+                sv.rssi.unwrap_or(0),
+                sv.link_up,
+                zectrix_net::counting::rx_frames(),
+                zectrix_net::counting::tx_frames()
+            );
+            return Outcome::Failed;
+        }
+        Err(e) => {
+            let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: {e:?}");
+            return Outcome::Failed;
+        }
+    };
     r.ok[0] = true;
     let _ = write!(
         r.wifi,

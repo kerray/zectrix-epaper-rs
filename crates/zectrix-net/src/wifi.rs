@@ -33,6 +33,10 @@ pub struct Link {
     /// Received signal strength of the access point, in dBm.
     pub rssi: Option<i32>,
     pub channel: u8,
+    /// The access point joined; pass it back as a [`Hint`] after the next wake.
+    pub bssid: [u8; 6],
+    /// The join went straight to the hinted access point, without a scan.
+    pub hinted: bool,
     /// Time from start until association succeeded.
     pub associate_ms: u32,
     /// Time from association until the DHCP lease.
@@ -73,6 +77,17 @@ pub enum WifiError {
     Dhcp(Survey),
 }
 
+/// The access point joined last time. Joining it directly skips the scans (the 2 s
+/// settle, the diagnostic scan and the driver's all-channel scan), a few seconds a wake.
+#[derive(Clone, Copy, Debug)]
+pub struct Hint {
+    pub channel: u8,
+    pub bssid: [u8; 6],
+}
+
+/// How long a hinted join may take before falling back to a full scan.
+const HINT_TIMEOUT: Duration = Duration::from_secs(4);
+
 static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
 // Static so that an early return never drops the controller (which would stop Wi-Fi)
 // while the embassy-net runner still drives the interface.
@@ -92,6 +107,7 @@ pub async fn connect(
     ssid: &str,
     password: &str,
     timeout: Duration,
+    hint: Option<Hint>,
 ) -> Result<Link, WifiError> {
     let t0 = Instant::now();
     let station = StationConfig::default()
@@ -101,9 +117,13 @@ pub async fn connect(
         .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
             password.try_into().map_err(|_| WifiError::BadCredentials)?,
         ));
+    let initial = match hint {
+        Some(h) => station.clone().with_channel(h.channel).with_bssid(h.bssid),
+        None => station.clone(),
+    };
     let controller = WifiController::new(
         wifi,
-        ControllerConfig::default().with_initial_config(Config::Station(station)),
+        ControllerConfig::default().with_initial_config(Config::Station(initial)),
     )
     .map_err(|_| WifiError::Driver)?;
     let controller = CONTROLLER.init(controller);
@@ -122,9 +142,54 @@ pub async fn connect(
     );
     spawner.spawn(net_task(runner).map_err(|_| WifiError::Driver)?);
 
+    let mut survey = Survey::default();
+    // The access point of the last wake first, without any scan.
+    let mut hinted = None;
+    if hint.is_some() {
+        survey.attempts = 1;
+        match with_timeout(HINT_TIMEOUT, controller.connect_async()).await {
+            Ok(Ok(info)) => hinted = Some(info),
+            other => {
+                warn!("wifi: hinted join failed: {other:?}");
+                let _ = with_timeout(Duration::from_secs(1), controller.disconnect_async()).await;
+                if controller.set_config(&Config::Station(station)).is_err() {
+                    return Err(WifiError::Driver);
+                }
+            }
+        }
+    }
+    let was_hinted = hinted.is_some();
+    let info = match hinted {
+        Some(info) => info,
+        None => full_join(controller, ssid, timeout, &mut survey).await?,
+    };
+    let associate_ms = t0.elapsed().as_millis() as u32;
+    info!(
+        "wifi: associated on channel {} in {associate_ms} ms{}",
+        info.channel,
+        if was_hinted { " (hinted)" } else { "" }
+    );
+    finish(
+        stack,
+        controller,
+        info,
+        associate_ms,
+        was_hinted,
+        timeout,
+        survey,
+    )
+    .await
+}
+
+/// Scan (for diagnostics), then join, retrying until `timeout`.
+async fn full_join(
+    controller: &mut WifiController<'static>,
+    ssid: &str,
+    timeout: Duration,
+    survey: &mut Survey,
+) -> Result<esp_radio::wifi::sta::ConnectedInfo, WifiError> {
     // Scan once so a failure can say whether the network was even visible, on which
     // channel and with which security.
-    let mut survey = Survey::default();
     // A scan right after the radio starts can come back empty; give it a moment.
     Timer::after(Duration::from_secs(2)).await;
     match controller
@@ -169,13 +234,19 @@ pub async fn connect(
         }
     })
     .await;
-    let info = attempt.map_err(|_| WifiError::Associate(survey))?;
-    let associate_ms = t0.elapsed().as_millis() as u32;
-    info!(
-        "wifi: associated on channel {} in {associate_ms} ms",
-        info.channel
-    );
+    attempt.map_err(|_| WifiError::Associate(*survey))
+}
 
+/// Wait for the DHCP lease after association.
+async fn finish(
+    stack: Stack<'static>,
+    controller: &'static mut WifiController<'static>,
+    info: esp_radio::wifi::sta::ConnectedInfo,
+    associate_ms: u32,
+    hinted: bool,
+    timeout: Duration,
+    mut survey: Survey,
+) -> Result<Link, WifiError> {
     let t1 = Instant::now();
     survey.rssi = controller.rssi().ok();
     // DHCP gets longer than association: some routers answer the first DISCOVER slowly.
@@ -210,6 +281,8 @@ pub async fn connect(
         ip,
         rssi,
         channel: info.channel,
+        bssid: info.bssid,
+        hinted,
         associate_ms,
         dhcp_ms,
     })
