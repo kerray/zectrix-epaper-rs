@@ -169,6 +169,17 @@ leftmost pixel, top line first, `w/8` bytes per line.
   bundle's row index. The answer is a whole new bundle, possibly of another screen (its own
   `X-Screen` says which). The device never repeats a failed press, because it may have
   taken effect. Without `X-Screen`, OK goes back to the menu. Up held always goes back.
+  A press answered with `204` (no body) leaves the server screen for the menu: a server
+  can offer a Back row that way. Label it with the Up-held shortcut too, since OK on an
+  action screen acts and does not go back.
+- **Device report (implemented):** every fetch carries `X-Net` with how this wake's Wi-Fi
+  join went, e.g. `join 812 ip 640 ch6 -46dBm hint` (association and DHCP time in ms,
+  channel, signal, and `hint` when the join went straight to the access point of the
+  last wake). Servers may log it; it never changes the answer.
+- **Retries (implemented):** a fetch is tried up to three times, rejoining Wi-Fi when it
+  dropped, but only while the request had not been sent (DNS, connect or TLS failed).
+  DNS asks every server of the DHCP lease, and after 3 s without an answer the address
+  that answered earlier in this wake is used (the certificate is still checked).
 - *Planned, with patches:* `POST <base>/event` with `{"screen":…, "row":…, "action":"ok"}` → one of:
   - `200` + a new screen bundle;
   - `200` + `application/x-note4-patch`:
@@ -291,5 +302,11 @@ whole rows.
   (host-tested); an example server with a dummy list. The host-tested core is done
   (`crates/zectrix-screen`, `tools/screen-bundle.py`); firmware wiring, the HTTP part and
   the example server are open.
-- **I4, screens:** an action screen (lights), then a calendar and the screen list.
+- **I4, screens:** an action screen (lights), then a calendar and the screen list. The
+  home screen with timed refresh, pressing rows, the pressed-row mark and Back rows
+  (`204`) run on the NOTE4 (2026-12-20); patches and `/event` are still planned.
+- **Wake speed:** the station keeps the access point's channel and BSSID in RTC memory
+  and joins it directly after deep sleep (no 2 s settle, no scans), with a 4 s fallback
+  to the full scan. Measure the gain from `X-Net` before tuning further (TLS session
+  resumption and server render time are the next candidates).
 - **I5, last answer:** after the voice track, the answer record and the QR screen.
