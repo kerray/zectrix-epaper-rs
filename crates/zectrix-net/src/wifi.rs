@@ -1,8 +1,8 @@
 //! Wi-Fi station bring-up: associate, start embassy-net, wait for a DHCP lease.
 //!
 //! This connects once (with retries) and reports timings, which is what a device that
-//! wakes, fetches and sleeps again needs. There is no reconnect task: the next wake
-//! simply connects again.
+//! wakes, fetches and sleeps again needs. There is no reconnect task: an app that stays
+//! awake calls [`reconnect`] when a fetch fails.
 
 use embassy_executor::Spawner;
 use embassy_net::{Ipv4Address, Runner, Stack, StackResources};
@@ -213,6 +213,26 @@ pub async fn connect(
         associate_ms,
         dhcp_ms,
     })
+}
+
+/// Join again if the station lost its access point, and wait for a lease. Returns whether
+/// the network is up; `timeout` bounds the whole attempt.
+pub async fn reconnect(
+    stack: Stack<'static>,
+    controller: &mut WifiController<'static>,
+    timeout: Duration,
+) -> bool {
+    with_timeout(timeout, async {
+        while !controller.is_connected() {
+            if let Err(e) = controller.connect_async().await {
+                warn!("wifi: reconnect failed: {e:?}");
+                Timer::after(Duration::from_millis(1000)).await;
+            }
+        }
+        stack.wait_config_up().await;
+    })
+    .await
+    .is_ok()
 }
 
 #[embassy_executor::task]

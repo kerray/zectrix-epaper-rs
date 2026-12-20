@@ -3499,6 +3499,7 @@ dependencies = [
  "heapless 0.9.3",
  "log",
  "mbedtls-rs",
+ "smoltcp",
  "static_cell",
 ]
 

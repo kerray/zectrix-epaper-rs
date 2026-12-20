@@ -53,6 +53,8 @@ embassy-futures = "0.1.2"
 embassy-net = { version = "0.9.1", features = ["proto-ipv4", "medium-ethernet", "dhcpv4", "tcp", "dns", "log"] }
 mbedtls-rs = { version = "0.3.0", features = ["esp32s3", "embassy-time", "log"] }
 embassy-net-driver = "0.2.0"
+# Only for the feature: without it embassy-net asks just the first DNS server of the lease.
+smoltcp = { version = "0.13", default-features = false, features = ["dns-max-server-count-3"] }
 tinyrlibc = { version = "0.5", default-features = false, features = ["memchr"] }
 
 [profile.dev]

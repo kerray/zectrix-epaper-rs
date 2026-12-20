@@ -19,6 +19,7 @@ hal = [
     "dep:embassy-executor",
     "dep:embassy-net",
     "dep:embassy-net-driver",
+    "dep:smoltcp",
     "dep:embassy-time",
     "dep:mbedtls-rs",
     "dep:log",
@@ -33,6 +34,7 @@ esp-rtos = { workspace = true, optional = true }
 embassy-executor = { workspace = true, optional = true }
 embassy-net = { workspace = true, optional = true }
 embassy-net-driver = { workspace = true, optional = true }
+smoltcp = { workspace = true, optional = true }
 embassy-time = { workspace = true, optional = true }
 mbedtls-rs = { workspace = true, optional = true }
 log = { workspace = true, optional = true }

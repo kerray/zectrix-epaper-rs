@@ -93,6 +93,7 @@ const FRAME_SERVER: https::Endpoint<'static> = https::Endpoint {
     },
     path: env!("FRAME_PATH"),
     ca_pem: FRAME_CA_PEM,
+    known_ip: None,
 };
 
 /// Trust anchor for the frame server: `FRAME_CA_PEM` if given, else ISRG Root X1.

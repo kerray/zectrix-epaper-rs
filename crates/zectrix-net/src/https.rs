@@ -3,8 +3,8 @@
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use embassy_net::{Stack, dns::DnsQueryType, tcp::TcpSocket};
-use embassy_time::{Duration, Instant};
+use embassy_net::{IpAddress, Stack, dns::DnsQueryType, tcp::TcpSocket};
+use embassy_time::{Duration, Instant, with_timeout};
 use log::info;
 use mbedtls_rs::io::Write;
 use mbedtls_rs::{
@@ -15,6 +15,8 @@ use crate::http::{self, HeadError, ResponseHead};
 
 /// Socket idle timeout. The whole fetch is bounded by the caller.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long DNS may take before [`Endpoint::known_ip`] is used instead.
+const DNS_PATIENCE: Duration = Duration::from_secs(3);
 /// Longest wait for the TLS close after the body is complete.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -31,6 +33,16 @@ pub enum Phase {
     Head,
     Body,
     Done,
+}
+
+impl Phase {
+    /// The request had not been sent yet, so repeating it cannot act twice.
+    pub fn before_request(self) -> bool {
+        matches!(
+            self,
+            Phase::Idle | Phase::Dns | Phase::Connect | Phase::Handshake
+        )
+    }
 }
 
 static PHASE: AtomicU8 = AtomicU8::new(Phase::Idle as u8);
@@ -73,6 +85,9 @@ pub struct Endpoint<'a> {
     pub path: &'a str,
     /// PEM trust anchor(s) for the server certificate, e.g. [`crate::ISRG_ROOT_X1_PEM`].
     pub ca_pem: &'a CStr,
+    /// The host's address from an earlier [`Response::ip`], used when DNS does not answer.
+    /// A wrong one is harmless: the certificate is still checked against `host`.
+    pub known_ip: Option<IpAddress>,
 }
 
 /// A completed fetch. The body is in the caller's buffer, `body[..body_len]`.
@@ -80,6 +95,8 @@ pub struct Endpoint<'a> {
 pub struct Response {
     pub head: ResponseHead,
     pub body_len: usize,
+    /// The address that answered.
+    pub ip: IpAddress,
     pub dns_ms: u32,
     pub connect_ms: u32,
     pub tls_ms: u32,
@@ -136,11 +153,18 @@ pub async fn send(
     let host = ep.host;
     let host_str = host.to_str().map_err(|_| FetchError::BadHost)?;
 
-    let addrs = stack
-        .dns_query(host_str, DnsQueryType::A)
-        .await
-        .map_err(|_| FetchError::Dns)?;
-    let ip = *addrs.first().ok_or(FetchError::Dns)?;
+    let lookup = async {
+        let addrs = stack.dns_query(host_str, DnsQueryType::A).await.ok()?;
+        addrs.first().copied()
+    };
+    let ip = match ep.known_ip {
+        Some(known) => with_timeout(DNS_PATIENCE, lookup)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(known),
+        None => lookup.await.ok_or(FetchError::Dns)?,
+    };
     let dns_ms = t0.elapsed().as_millis() as u32;
 
     let mut rx = [0u8; 4096];
@@ -234,7 +258,7 @@ pub async fn send(
     enter(Phase::Done);
     // Best effort and bounded: the body is complete, and a peer that never answers the
     // close must not turn a finished fetch into a caller's timeout.
-    let _ = embassy_time::with_timeout(CLOSE_TIMEOUT, session.close()).await;
+    let _ = with_timeout(CLOSE_TIMEOUT, session.close()).await;
 
     let total_ms = t0.elapsed().as_millis() as u32;
     info!(
@@ -244,6 +268,7 @@ pub async fn send(
     Ok(Response {
         head,
         body_len,
+        ip,
         dns_ms,
         connect_ms,
         tls_ms,

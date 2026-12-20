@@ -51,6 +51,9 @@ pub const SCREEN_ID_MAX: usize = zectrix_net::http::SCREEN_ID_MAX;
 
 const WIFI_TIMEOUT: Duration = Duration::from_secs(20);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Tries per fetch, as long as the request was not sent.
+const ATTEMPTS: u32 = 3;
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 static TRNG: StaticCell<Trng> = StaticCell::new();
 static ACCEL: StaticCell<EspAccel<'static>> = StaticCell::new();
@@ -79,6 +82,8 @@ pub struct Net {
     controller: &'static mut esp_radio::wifi::WifiController<'static>,
     tls: Tls<'static>,
     _hooks: EspHooksGuard<'static>,
+    /// Where the server was last reached, for when DNS does not answer.
+    server_ip: Option<embassy_net::IpAddress>,
     /// For the Network screen: the link, and the last fetch's timings.
     pub link: Label,
     pub last_fetch: Label,
@@ -118,28 +123,50 @@ impl Net {
             port: SCREEN_PORT,
             path: &path,
             ca_pem: SCREEN_CA_PEM,
+            known_ip: None, // set per attempt
         };
         let auth = [("Authorization", SCREEN_AUTH)];
         let headers: &[(&str, &str)] = if SCREEN_KEY.is_empty() { &[] } else { &auth };
         let t = Instant::now();
         let rx0 = zectrix_net::counting::rx_frames();
         self.detail.clear();
-        let resp = match with_timeout(
-            FETCH_TIMEOUT,
-            https::send(method, self.stack, self.tls.reference(), ep, headers, body),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => {
-                self.diagnose(t, rx0);
-                return Err(reason(format_args!("fetch: {e:?}")));
+        let mut attempt = 1;
+        let resp = loop {
+            let ep = https::Endpoint {
+                known_ip: self.server_ip,
+                ..ep
+            };
+            let result = with_timeout(
+                FETCH_TIMEOUT,
+                https::send(
+                    method,
+                    self.stack,
+                    self.tls.reference(),
+                    ep,
+                    headers,
+                    &mut *body,
+                ),
+            )
+            .await;
+            let why = match result {
+                Ok(Ok(resp)) => break resp,
+                Ok(Err(e)) => reason(format_args!("fetch: {e:?}")),
+                Err(_) => reason(format_args!("fetch: timeout")),
+            };
+            self.diagnose(t, rx0);
+            // Only while nothing was sent: a press must never act twice.
+            if attempt == ATTEMPTS || !https::phase().before_request() {
+                return Err(why);
             }
-            Err(_) => {
-                self.diagnose(t, rx0);
-                return Err(reason(format_args!("fetch: timeout")));
+            attempt += 1;
+            self.server_ip = None; // it may have moved: ask DNS alone next time
+            log::warn!("{why}; attempt {attempt}");
+            if !wifi::reconnect(self.stack, self.controller, RECONNECT_TIMEOUT).await {
+                return Err(why);
             }
         };
+        self.detail.clear();
+        self.server_ip = Some(resp.ip);
         info!(
             "screen {id}: {} {} B in {} ms",
             resp.head.status,
@@ -169,6 +196,7 @@ impl Net {
     /// Fill `detail` after a failure: the phase the fetch reached, response bytes, radio
     /// frames received during it, and whether the station is still associated.
     fn diagnose(&mut self, t: Instant, rx0: u32) {
+        self.detail.clear();
         let frames = zectrix_net::counting::rx_frames().wrapping_sub(rx0);
         let assoc = if self.controller.is_connected() {
             "assoc"
@@ -249,6 +277,7 @@ pub async fn start(spawner: Spawner, parts: Parts) -> Result<Net, Label> {
         controller: link.controller,
         tls,
         _hooks: hooks,
+        server_ip: None,
         link: summary,
         last_fetch: Label::new(),
         detail: Label::new(),
