@@ -1,3 +1,6 @@
 # User/runtime configuration (esp-config).
 [env]
 ESP_LOG = "info"
+# esp-radio drops Wi-Fi events when this queue is full (default 2), and a dropped "connected"
+# or "disconnected" stalls the join. The main task does not read it during a panel refresh.
+ESP_RADIO_CONFIG_EVENT_CHANNEL_CAPACITY = "8"

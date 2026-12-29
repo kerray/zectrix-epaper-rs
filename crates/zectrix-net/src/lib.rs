@@ -1,9 +1,10 @@
 //! Networking for the ZECTRIX NOTE4 and NOTE4C: Wi-Fi station, HTTPS GET or POST of one
 //! resource per connection, and the small HTTP/1.1 client behind it.
 //!
-//! The parser in [`http`], the request/response exchange in [`exchange`] and the build-script
-//! helper [`dotenv`] always build and are tested on the host. The `build` feature adds `build_config`, the compile-time configuration
-//! shared by the firmware build scripts (host, std). The `hal` feature adds the ESP32-S3
+//! The parser in [`http`], the request/response exchange in [`exchange`], the join report in
+//! [`report`] and the build-script helper [`dotenv`] always build and are tested on the host.
+//! The `build` feature adds `build_config`, the compile-time configuration shared by the
+//! firmware build scripts (host, std). The `hal` feature adds the ESP32-S3
 //! parts: `wifi` (esp-radio + embassy-net), `https` (mbedtls-rs) and `counting`.
 
 #![cfg_attr(not(test), no_std)]
@@ -11,6 +12,7 @@
 pub mod dotenv;
 pub mod exchange;
 pub mod http;
+pub mod report;
 
 #[cfg(feature = "build")]
 pub mod build_config;

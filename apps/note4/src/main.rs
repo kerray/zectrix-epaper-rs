@@ -87,6 +87,8 @@ use static_cell::{ConstStaticCell, StaticCell};
 #[cfg(screen_server)]
 use tinyrlibc as _;
 use zectrix_board::power::{self, Battery, PowerLatch};
+#[cfg(screen_server)]
+use zectrix_net::report::Wake;
 use zectrix_screen::{
     ButtonConfig, Event, Layout, Merge, Presenter, RefreshPolicy, Screen, Session, Shown, Update,
     menu::{Item, Menu, Nav, Outcome},
@@ -819,6 +821,21 @@ fn show(
     }
 }
 
+/// Whether this timed wake runs the idle recorder thread: every other one does, though it
+/// never records then. Nobody is watching and nothing else differs, so `X-Net` (`wT1` against
+/// `wT0`) shows whether the thread alone slows the join. Remove once that is settled.
+#[cfg(screen_server)]
+fn recorder_test() -> bool {
+    // Arbitrary after power-up, which is fine: only the lowest bit counts.
+    #[esp_hal::ram(unstable(rtc_fast, persistent))]
+    static mut S_TIMED_WAKES: u32 = 0;
+    // SAFETY: called once per boot, by the main task.
+    unsafe {
+        S_TIMED_WAKES = S_TIMED_WAKES.wrapping_add(1);
+        S_TIMED_WAKES % 2 == 1
+    }
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
@@ -843,7 +860,7 @@ async fn main(spawner: Spawner) -> ! {
     #[cfg(screen_server)]
     let upload_tx = buffers.upload_tx;
     #[cfg(screen_server)]
-    if !timer_wake && !buffers.recording.is_empty() {
+    if (!timer_wake || recorder_test()) && !buffers.recording.is_empty() {
         voice::start(
             voice::Parts {
                 i2c: p.I2C0,
@@ -861,6 +878,7 @@ async fn main(spawner: Spawner) -> ! {
             },
             buffers.recording,
             woke_by_ok,
+            !timer_wake,
         );
     }
     // Wi-Fi starts at boot in the background, so it is usually up by the time a server
@@ -874,6 +892,13 @@ async fn main(spawner: Spawner) -> ! {
             sha: p.SHA,
             rsa: p.RSA,
             aes: p.AES,
+        },
+        if timer_wake {
+            Wake::Timer
+        } else if woke_by_ok {
+            Wake::Button
+        } else {
+            Wake::Reset
         },
     ));
     // After a crash, start nothing early: the crash may have been in the Wi-Fi start,
@@ -893,6 +918,9 @@ async fn main(spawner: Spawner) -> ! {
             embassy_futures::select::Either::Second(()) => NetState::Starting,
         }
     };
+    // That poll also calibrated the radio.
+    #[cfg(screen_server)]
+    voice::radio_started();
     #[cfg(screen_server)]
     let mut net_up_ms = now_ms();
     #[cfg(not(screen_server))]
@@ -1059,6 +1087,10 @@ async fn main(spawner: Spawner) -> ! {
             let result = fetch_now!(HOME);
             ui.home_loaded(result)
         };
+        #[cfg(screen_server)]
+        if let NetState::Up(n) = &mut net {
+            n.leave().await;
+        }
         // No more networking follows, so the battery can be read (for the next wake's
         // X-Battery-mV).
         let battery_mv = battery.read_mv();
@@ -1395,6 +1427,10 @@ async fn main(spawner: Spawner) -> ! {
         } else {
             RETRY_SLEEP_S
         });
+    }
+    #[cfg(screen_server)]
+    if let NetState::Up(n) = &mut net {
+        n.leave().await;
     }
     // No more networking follows, so the battery can be read.
     status = read_status(&mut battery, true);

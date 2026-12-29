@@ -16,9 +16,9 @@ fn main() {
 /// Longest screen id the firmware appends to `SCREEN_URL` (keep in sync with
 /// `src/remote.rs`, `SCREEN_ID_MAX`), plus ETag and key headers, must fit the request buffer.
 const SCREEN_ID_MAX: usize = 24;
-/// Longest values of the other headers `src/remote.rs` sends (keep in sync): `X-Net` (a
-/// `Label`, `heapless::String<48>`) and `X-Battery-mV` (`BATTERY_MAX`).
-const NET_MAX: usize = 48;
+/// Longest values of the other headers `src/remote.rs` sends: `X-Net` and `X-Battery-mV`
+/// (keep in sync: `BATTERY_MAX`).
+const NET_MAX: usize = zectrix_net::report::NET_MAX;
 const BATTERY_MAX: usize = 10;
 
 /// Optional compile-time configuration for server screens. Where values come from (the

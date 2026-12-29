@@ -42,6 +42,7 @@ use zectrix_board::audio::{
 use zectrix_board::audio_hal::{self, I2sParts, Streams};
 use zectrix_board::pins;
 use zectrix_board::power::{self, AudioPower};
+use zectrix_net::report::Recorder as Activity;
 use zectrix_screen::{Button, ButtonConfig, Buttons, Event};
 use zectrix_voice::Take;
 
@@ -59,6 +60,11 @@ static STATE: AtomicU8 = AtomicU8::new(OFF);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 /// The audio rail is on (also while the end beep plays, after `RECORDING`).
 static POWERED: AtomicBool = AtomicBool::new(false);
+/// The thread exists; the audio rail was on at least once. For the join report.
+static STARTED: AtomicBool = AtomicBool::new(false);
+static USED: AtomicBool = AtomicBool::new(false);
+/// The radio is calibrated (or will not be started now), see [`radio_started`].
+static RADIO_STARTED: AtomicBool = AtomicBool::new(false);
 static RESULT: Mutex<Cell<Outcome>> = Mutex::new(Cell::new(Err(Fault::Codec)));
 static CONTEXT: StaticCell<Recorder> = StaticCell::new();
 
@@ -83,8 +89,10 @@ impl Fault {
     }
 }
 
-/// Above the main task (0), below the Wi-Fi driver's threads (about 20).
-const PRIORITY: u32 = 2;
+/// Above the main task (0) and below everything of Wi-Fi: esp-rtos runs the driver's timers
+/// at 2 (its default), the driver itself runs at 29. At 2 the recorder would share time
+/// slices of 10 ms with the timers.
+const PRIORITY: u32 = 1;
 /// Interrupts also run on the current thread's stack.
 const STACK_BYTES: usize = 8 * 1024;
 /// Button sampling while nothing is recorded.
@@ -95,6 +103,8 @@ const AUDIO_POLL: Duration = Duration::from_millis(5);
 const RAIL_SETTLE: Duration = Duration::from_millis(20);
 /// No microphone data for this long: a ring ran over (or dry) and the stream stopped.
 const STALL: Duration = Duration::from_millis(250);
+/// Longest wait for the radio's calibration before the audio rail goes on.
+const RADIO_WAIT: Duration = Duration::from_millis(1_000);
 /// Longest wait for the end beep to leave the speaker.
 const TAIL: Duration = Duration::from_millis(1_500);
 /// As in `apps/audio`, where both were tried on the NOTE4.
@@ -137,7 +147,8 @@ static BUFFER: Mutex<Cell<(usize, usize)>> = Mutex::new(Cell::new((0, 0)));
 
 /// Start the recorder. Call once, after `esp_rtos::start`. With `woke_by_ok`, an OK that is
 /// still down counts as held since the chip woke; otherwise it must be released first.
-pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool) {
+/// Without `listen` the thread runs but never records, until [`arm`].
+pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool, listen: bool) {
     // SAFETY: see `Recorder::pin`; the main task drives the LED only at start and at sleep.
     let (pin, led) = unsafe { (GPIO0::steal(), GPIO3::steal()) };
     let pin = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
@@ -165,7 +176,10 @@ pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool) {
         led: Output::new(led, Level::Low, OutputConfig::default()), // on
         ok,
     });
-    STATE.store(ARMED, Ordering::Release);
+    if listen {
+        STATE.store(ARMED, Ordering::Release);
+    }
+    STARTED.store(true, Ordering::Release);
     // SAFETY: the context is 'static and used by this one thread only. Everything in it may
     // move to another thread: owned peripherals, DMA rings and a pointer to a buffer whose
     // owner STATE names.
@@ -178,6 +192,26 @@ pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool) {
             Some(0),
             STACK_BYTES,
         );
+    }
+}
+
+/// Call once the radio has started, or when it is not started early. Its calibration must not
+/// see the audio rail and the amplifier switch on (compare the ADC in docs/ROADMAP.md,
+/// "Lessons"), so a recording started by the OK that woke the device waits for this. Nothing
+/// is lost: the start beep comes after it.
+pub fn radio_started() {
+    RADIO_STARTED.store(true, Ordering::Release);
+}
+
+/// What the recorder did so far, for the join report.
+pub fn recorder() -> Activity {
+    match (
+        STARTED.load(Ordering::Acquire),
+        USED.load(Ordering::Acquire),
+    ) {
+        (_, true) => Activity::Recorded,
+        (true, false) => Activity::Idle,
+        (false, false) => Activity::Absent,
     }
 }
 
@@ -301,7 +335,12 @@ impl Recorder {
     /// power down.
     fn session(&mut self) {
         CANCEL.store(false, Ordering::Release);
+        let t = Instant::now();
+        while !RADIO_STARTED.load(Ordering::Acquire) && t.elapsed() < RADIO_WAIT {
+            sleep(AUDIO_POLL);
+        }
         POWERED.store(true, Ordering::Release);
+        USED.store(true, Ordering::Release);
         // SAFETY: `self` owns the peripherals, and these copies are gone at the end of this
         // function, before the next ones are made.
         let p = unsafe {

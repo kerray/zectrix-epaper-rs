@@ -17,7 +17,8 @@ bench = false
 # exception-handler turns CPU exceptions into panics, which src/crash.rs records.
 esp-hal = { workspace = true, features = ["exception-handler"] }
 esp-bootloader-esp-idf.workspace = true
-esp-alloc.workspace = true
+# internal-heap-stats: the least free heap, for X-Net.
+esp-alloc = { workspace = true, features = ["internal-heap-stats"] }
 esp-println.workspace = true
 critical-section.workspace = true
 log.workspace = true

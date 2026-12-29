@@ -16,7 +16,8 @@ use mbedtls_rs::Tls;
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use static_cell::StaticCell;
 use zectrix_net::http::Method;
-use zectrix_net::{https, wifi};
+use zectrix_net::report::{JoinReport, NET_MAX, Wake};
+use zectrix_net::{counting, https, wifi};
 use zectrix_screen::{Layout, view::Label};
 use zectrix_voice::{Base64Pcm, Next, Stage, Watchdog, after_failure, status_message};
 
@@ -160,7 +161,7 @@ pub struct Net {
     /// After a failed fetch: where it stopped and the Wi-Fi state then.
     pub detail: Label,
     /// `X-Net`, sent with every fetch: how the join went, for the server's log.
-    net_header: Label,
+    net_header: heapless::String<NET_MAX>,
 }
 
 impl Net {
@@ -395,6 +396,11 @@ impl Net {
 }
 
 impl Net {
+    /// Leave the access point, before deep sleep. No networking afterwards.
+    pub async fn leave(&mut self) {
+        wifi::leave(self.controller).await;
+    }
+
     /// Fill `detail` after a failure: the phase the fetch reached, response bytes, radio
     /// frames received during it, and whether the station is still associated.
     fn diagnose(&mut self, t: Instant, rx0: u32) {
@@ -444,7 +450,7 @@ fn headers<'a>(
 
 /// Join Wi-Fi and set up TLS. Wi-Fi can be started once per boot, so a failure is final
 /// until the next wake.
-pub async fn start(spawner: Spawner, parts: Parts) -> Result<Net, Label> {
+pub async fn start(spawner: Spawner, parts: Parts, wake: Wake) -> Result<Net, Label> {
     let hint = load_hint();
     let link = wifi::connect(
         spawner,
@@ -477,6 +483,23 @@ pub async fn start(spawner: Spawner, parts: Parts) -> Result<Net, Label> {
             e => reason(format_args!("Wi-Fi: {e:?}")),
         }
     })?;
+    let heap = esp_alloc::HEAP.stats();
+    let net_header = JoinReport {
+        associate_ms: link.associate_ms,
+        dhcp_ms: link.dhcp_ms,
+        channel: link.channel,
+        rssi: link.rssi.unwrap_or(0),
+        hint: link.hint,
+        attempts: link.attempts,
+        last_reason: link.last_reason,
+        heap_min_kib: heap.size.saturating_sub(heap.max_usage) / 1024,
+        wake,
+        recorder: crate::voice::recorder(),
+        tx: counting::tx_frames(),
+        rx: counting::rx_frames(),
+    }
+    .header();
+    info!("wifi: {net_header}");
     store_hint(Some(wifi::Hint {
         channel: link.channel,
         bssid: link.bssid,
@@ -502,16 +525,6 @@ pub async fn start(spawner: Spawner, parts: Parts) -> Result<Net, Label> {
     let queue = QUEUE.init(accel.start());
     // SAFETY: the queue is 'static, so it outlives every TLS session.
     let hooks = unsafe { queue.hook() };
-    let mut net_header = Label::new();
-    let _ = write!(
-        net_header,
-        "join {} ip {} ch{} {}dBm{}",
-        link.associate_ms,
-        link.dhcp_ms,
-        link.channel,
-        link.rssi.unwrap_or(0),
-        if link.hinted { " hint" } else { "" }
-    );
     let mut summary = Label::new();
     let _ = write!(
         summary,
