@@ -1,8 +1,8 @@
 //! Wi-Fi station bring-up: associate, start embassy-net, wait for a DHCP lease.
 //!
 //! This connects once (with retries) and reports timings, which is what a device that
-//! wakes, fetches and sleeps again needs. There is no reconnect task: the next wake
-//! simply connects again.
+//! wakes, fetches and sleeps again needs. There is no reconnect task: an app that stays
+//! awake calls [`reconnect`] when a fetch fails.
 
 use embassy_executor::Spawner;
 use embassy_net::{Ipv4Address, Runner, Stack, StackResources};
@@ -16,6 +16,7 @@ use log::{info, warn};
 use static_cell::StaticCell;
 
 use crate::counting::Counting;
+use crate::report::HintUse;
 
 /// Maximum transmit power in 0.25 dBm steps. esp-radio defaults to 20 (5 dBm), which
 /// access points often do not hear: on the NOTE4C, 15 dBm (60) gave runs with an empty
@@ -33,6 +34,14 @@ pub struct Link {
     /// Received signal strength of the access point, in dBm.
     pub rssi: Option<i32>,
     pub channel: u8,
+    /// The access point joined; pass it back as a [`Hint`] after the next wake.
+    pub bssid: [u8; 6],
+    /// Whether the join went straight to the hinted access point.
+    pub hint: HintUse,
+    /// Association attempts, the hinted one included.
+    pub attempts: u8,
+    /// Number of the last failure's reason (see [`crate::report::JoinReport`]).
+    pub last_reason: u16,
     /// Time from start until association succeeded.
     pub associate_ms: u32,
     /// Time from association until the DHCP lease.
@@ -49,6 +58,8 @@ pub struct Survey {
     /// Access points of any SSID in the scan.
     pub total: u8,
     pub attempts: u8,
+    /// The scan itself failed (so `total` = 0 says nothing about the air).
+    pub scan_failed: bool,
     /// Reason the access point gave for the last failed attempt.
     pub last_reason: Option<DisconnectReason>,
     /// After association: signal in dBm, whether embassy-net saw the link come up, and
@@ -71,6 +82,25 @@ pub enum WifiError {
     Dhcp(Survey),
 }
 
+/// The access point joined last time. Joining it directly skips the driver's search of all
+/// channels.
+#[derive(Clone, Copy, Debug)]
+pub struct Hint {
+    pub channel: u8,
+    pub bssid: [u8; 6],
+}
+
+/// How long a hinted join may take before falling back to a full scan.
+const HINT_TIMEOUT: Duration = Duration::from_secs(4);
+/// One attempt without a hint. The driver's search takes up to ~2.5 s of it.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// The diagnostic scan usually takes ~2 s.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+const LEAVE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Wait for a lease before associating again: two DISCOVERs and their answers.
+const LEASE_PATIENCE: Duration = Duration::from_secs(9);
+
 static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
 // Static so that an early return never drops the controller (which would stop Wi-Fi)
 // while the embassy-net runner still drives the interface.
@@ -90,6 +120,7 @@ pub async fn connect(
     ssid: &str,
     password: &str,
     timeout: Duration,
+    hint: Option<Hint>,
 ) -> Result<Link, WifiError> {
     let t0 = Instant::now();
     let station = StationConfig::default()
@@ -99,9 +130,13 @@ pub async fn connect(
         .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
             password.try_into().map_err(|_| WifiError::BadCredentials)?,
         ));
+    let initial = match hint {
+        Some(h) => station.clone().with_channel(h.channel).with_bssid(h.bssid),
+        None => station.clone(),
+    };
     let controller = WifiController::new(
         wifi,
-        ControllerConfig::default().with_initial_config(Config::Station(station)),
+        ControllerConfig::default().with_initial_config(Config::Station(initial)),
     )
     .map_err(|_| WifiError::Driver)?;
     let controller = CONTROLLER.init(controller);
@@ -114,22 +149,140 @@ pub async fn connect(
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
     let (stack, runner) = embassy_net::new(
         Counting(Interface::station()),
-        embassy_net::Config::dhcpv4(Default::default()),
+        embassy_net::Config::dhcpv4(dhcp_config()),
         RESOURCES.init(StackResources::new()),
         seed,
     );
     spawner.spawn(net_task(runner).map_err(|_| WifiError::Driver)?);
 
-    // Scan once so a failure can say whether the network was even visible, on which
-    // channel and with which security.
     let mut survey = Survey::default();
-    // A scan right after the radio starts can come back empty; give it a moment.
-    Timer::after(Duration::from_secs(2)).await;
-    match controller
-        .scan_async(&ScanConfig::default().with_max(30))
-        .await
-    {
-        Ok(aps) => {
+    // The access point of the last wake first, on its channel only.
+    let mut joined = None;
+    if hint.is_some() {
+        survey.attempts = 1;
+        match join_once(controller, HINT_TIMEOUT).await {
+            Ok(info) => joined = Some(info),
+            Err(reason) => {
+                survey.last_reason = reason;
+                warn!("wifi: hinted join failed: {reason:?}");
+                if controller.set_config(&Config::Station(station)).is_err() {
+                    return Err(WifiError::Driver);
+                }
+            }
+        }
+    }
+    let hint_use = match (hint, joined) {
+        (None, _) => HintUse::None,
+        (Some(_), Some(_)) => HintUse::Joined,
+        (Some(_), None) => HintUse::Failed,
+    };
+    let info = match joined {
+        Some(info) => info,
+        None => full_join(controller, ssid, timeout, &mut survey).await?,
+    };
+    let associate_ms = t0.elapsed().as_millis() as u32;
+    info!(
+        "wifi: associated on channel {} in {associate_ms} ms, attempt {}, hint {hint_use:?}",
+        info.channel, survey.attempts
+    );
+    finish(
+        stack,
+        controller,
+        info,
+        associate_ms,
+        hint_use,
+        timeout,
+        survey,
+    )
+    .await
+}
+
+/// smoltcp repeats a lost DISCOVER after 10 s and a lost REQUEST after 5 s, so one lost
+/// frame costs that much of a wake. A repeated DISCOVER has a new id and the answer to the
+/// old one is ignored, so leave routers that check the address first (up to 3 s) their time.
+fn dhcp_config() -> embassy_net::DhcpConfig {
+    let mut dhcp = embassy_net::DhcpConfig::default();
+    dhcp.retry_config.discover_timeout = smoltcp::time::Duration::from_secs(4);
+    dhcp.retry_config.initial_request_timeout = smoltcp::time::Duration::from_secs(1);
+    dhcp
+}
+
+/// The access point a join ended at.
+#[derive(Clone, Copy, Debug)]
+struct Joined {
+    channel: u8,
+    bssid: [u8; 6],
+}
+
+/// One association, with a limit of its own: the driver drops events when its queue is
+/// full, and `connect_async` would then wait forever. On failure nothing is in progress any
+/// more, and the reason is the access point's or driver's, if one was given.
+async fn join_once(
+    controller: &mut WifiController<'static>,
+    limit: Duration,
+) -> Result<Joined, Option<DisconnectReason>> {
+    match with_timeout(limit, controller.connect_async()).await {
+        Ok(Ok(info)) => Ok(Joined {
+            channel: info.channel,
+            bssid: info.bssid,
+        }),
+        Ok(Err(ConnectionError::Failed(info))) => Err(Some(info.reason)),
+        Ok(Err(e)) => {
+            warn!("wifi: connect: {e:?}");
+            Err(None)
+        }
+        Err(_) => {
+            // Joined, but the event was lost?
+            if controller.is_connected()
+                && let Ok(ap) = controller.ap_info()
+            {
+                return Ok(Joined {
+                    channel: ap.channel,
+                    bssid: ap.bssid,
+                });
+            }
+            leave(controller).await;
+            Err(None)
+        }
+    }
+}
+
+/// Join by SSID, retrying until `timeout`. The driver searches the channels itself, so the
+/// first attempt starts at once. Only when it fails does a scan of our own follow, once: it
+/// tells whether the network is visible, on which channel and with which security.
+async fn full_join(
+    controller: &mut WifiController<'static>,
+    ssid: &str,
+    timeout: Duration,
+    survey: &mut Survey,
+) -> Result<Joined, WifiError> {
+    let joined = with_timeout(timeout + SCAN_TIMEOUT, async {
+        let mut scanned = false;
+        loop {
+            survey.attempts = survey.attempts.saturating_add(1);
+            match join_once(controller, ATTEMPT_TIMEOUT).await {
+                Ok(info) => break info,
+                Err(reason) => {
+                    warn!("wifi: attempt {} failed: {reason:?}", survey.attempts);
+                    survey.last_reason = reason;
+                }
+            }
+            Timer::after(RETRY_PAUSE).await;
+            if !scanned {
+                scanned = true;
+                scan(controller, ssid, survey).await;
+            }
+        }
+    })
+    .await;
+    joined.map_err(|_| WifiError::Associate(*survey))
+}
+
+/// Scan all channels into `survey`.
+async fn scan(controller: &mut WifiController<'static>, ssid: &str, survey: &mut Survey) {
+    let config = ScanConfig::default().with_max(30);
+    match with_timeout(SCAN_TIMEOUT, controller.scan_async(&config)).await {
+        Ok(Ok(aps)) => {
             survey.total = aps.len().min(255) as u8;
             for ap in aps.iter().filter(|ap| ap.ssid.as_str() == ssid) {
                 survey.matches += 1;
@@ -145,42 +298,52 @@ pub async fn connect(
                 survey.total, survey.matches, survey.best
             );
         }
-        Err(e) => warn!("wifi: scan failed: {e:?}"),
-    }
-
-    let attempt = with_timeout(timeout, async {
-        loop {
-            survey.attempts = survey.attempts.saturating_add(1);
-            match controller.connect_async().await {
-                Ok(info) => break info,
-                Err(e) => {
-                    warn!("wifi: connect failed: {e:?}");
-                    if let ConnectionError::Failed(info) = e {
-                        survey.last_reason = Some(info.reason);
-                    }
-                    Timer::after(Duration::from_millis(1000)).await;
-                }
-            }
+        other => {
+            survey.scan_failed = true;
+            warn!("wifi: scan failed: {:?}", other.map(|r| r.map(|_| ())));
         }
-    })
-    .await;
-    let info = attempt.map_err(|_| WifiError::Associate(survey))?;
-    let associate_ms = t0.elapsed().as_millis() as u32;
-    info!(
-        "wifi: associated on channel {} in {associate_ms} ms",
-        info.channel
-    );
+    }
+}
 
+/// Tell the access point that we leave, and wait briefly until it is sent. Do this before
+/// deep sleep: otherwise the access point keeps the old association, and one with
+/// protected management frames first questions that dead station before it accepts the
+/// next join.
+pub async fn leave(controller: &mut WifiController<'static>) {
+    let _ = with_timeout(LEAVE_TIMEOUT, controller.disconnect_async()).await;
+}
+
+/// Wait for the DHCP lease after association. Without one for [`LEASE_PATIENCE`], associate
+/// again: a link that carries no frames does not heal by waiting.
+async fn finish(
+    stack: Stack<'static>,
+    controller: &'static mut WifiController<'static>,
+    mut info: Joined,
+    associate_ms: u32,
+    hint: HintUse,
+    timeout: Duration,
+    mut survey: Survey,
+) -> Result<Link, WifiError> {
     let t1 = Instant::now();
     survey.rssi = controller.rssi().ok();
     // DHCP gets longer than association: some routers answer the first DISCOVER slowly.
     let lease = with_timeout(timeout + Duration::from_secs(10), async {
         loop {
-            survey.link_up |= stack.is_link_up();
-            if let Some(cfg) = stack.config_v4() {
-                break cfg.address.address();
+            let since = Instant::now();
+            while since.elapsed() < LEASE_PATIENCE {
+                survey.link_up |= stack.is_link_up();
+                if let Some(cfg) = stack.config_v4() {
+                    return cfg.address.address();
+                }
+                Timer::after(Duration::from_millis(50)).await;
             }
-            Timer::after(Duration::from_millis(100)).await;
+            warn!("wifi: no lease yet, joining again");
+            leave(controller).await;
+            survey.attempts = survey.attempts.saturating_add(1);
+            match join_once(controller, ATTEMPT_TIMEOUT).await {
+                Ok(again) => info = again,
+                Err(reason) => survey.last_reason = reason,
+            }
         }
     })
     .await;
@@ -205,9 +368,68 @@ pub async fn connect(
         ip,
         rssi,
         channel: info.channel,
+        bssid: info.bssid,
+        hint,
+        attempts: survey.attempts,
+        last_reason: survey.last_reason.map_or(0, reason_code),
         associate_ms,
         dhcp_ms,
     })
+}
+
+/// The number behind a reason (IEEE 802.11 below 200, ESP-IDF's `wifi_err_reason_t` above);
+/// 1 (unspecified) for those that a home network does not give.
+fn reason_code(reason: DisconnectReason) -> u16 {
+    use DisconnectReason as R;
+    match reason {
+        R::AuthenticationExpired => 2,
+        R::AuthenticationLeave => 3,
+        R::DisassociatedDueToInactivity => 4,
+        R::AssociationTooMany => 5,
+        R::Class2FrameFromNonAuthenticatedStation => 6,
+        R::Class3FrameFromNonAssociatedStation => 7,
+        R::AssociationLeave => 8,
+        R::AssociationNotAuthenticated => 9,
+        R::BssTransitionDisassociated => 12,
+        R::MicFailure => 14,
+        R::FourWayHandshakeTimeout => 15,
+        R::MissingAcks => 34,
+        R::Timeout => 39,
+        R::BeaconTimeout => 200,
+        R::NoAccessPointFound => 201,
+        R::AuthenticationFailed => 202,
+        R::AssociationFailed => 203,
+        R::HandshakeTimeout => 204,
+        R::ConnectionFailed => 205,
+        R::AccessPointTsfReset => 206,
+        R::Roaming => 207,
+        R::AssociationComebackTimeTooLong => 208,
+        R::SaQueryTimeout => 209,
+        R::NoAccessPointFoundWithCompatibleSecurity => 210,
+        R::NoAccessPointFoundInAuthmodeThreshold => 211,
+        R::NoAccessPointFoundInRssiThreshold => 212,
+        _ => 1,
+    }
+}
+
+/// Join again if the station lost its access point, and wait for a lease. Returns whether
+/// the network is up; `timeout` bounds the whole attempt.
+pub async fn reconnect(
+    stack: Stack<'static>,
+    controller: &mut WifiController<'static>,
+    timeout: Duration,
+) -> bool {
+    with_timeout(timeout, async {
+        while !controller.is_connected() {
+            if let Err(e) = controller.connect_async().await {
+                warn!("wifi: reconnect failed: {e:?}");
+                Timer::after(Duration::from_millis(1000)).await;
+            }
+        }
+        stack.wait_config_up().await;
+    })
+    .await
+    .is_ok()
 }
 
 #[embassy_executor::task]

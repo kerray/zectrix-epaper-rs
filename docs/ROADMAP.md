@@ -87,9 +87,15 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
   `bootloader_random_enable`, it shares the RF/ADC path and the radio hears nothing. The
   running radio is itself an entropy source for `Trng`.
 - Read the battery ADC **after** the network work: an ADC read just before Wi-Fi left the
-  station associated but without a DHCP lease.
+  station associated but without a DHCP lease. Both apps therefore keep the reading in RTC
+  memory and send it as `X-Battery-mV` on the next wake.
 - TX power 20 dBm (`set_max_tx_power(80)`); 15 dBm gave `AuthenticationExpired` at -79 dBm.
-- The first scan right after the radio starts can come back empty; wait ~2 s.
+- The first scan right after the radio starts can come back empty; wait ~2 s. The join
+  itself need not wait: the driver searches the channels, and a failed try is repeated.
+- Leave the access point (`wifi::leave`) before deep sleep, or it keeps the old association.
+- esp-radio's event queue holds 2 events by default and drops new ones when full; give every
+  wait for the driver a timeout.
+- smoltcp repeats a lost DHCP DISCOVER only after 10 s and a REQUEST after 5 s.
 - Typical run: associate ~1-3 s, DHCP ~0.1 s.
 
 ### M2: NOTE4C frame client ✅
@@ -120,9 +126,13 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
 
 ### Voice track V1–V4 (both devices)
 
-- [ ] **V1, audio loopback:** ES8311 setup over I2C, full-duplex I2S; record while OK is held
-  and play it back; beeps. No network needed. Built (`crates/es8311`, `apps/audio`,
-  [AUDIO.md](AUDIO.md)); not yet tried on hardware.
+- [x] **V1, audio loopback:** ES8311 setup over I2C, full-duplex I2S; record while OK is held
+  and play it back; beeps. No network needed. `crates/es8311`, `apps/audio`; works on the
+  NOTE4 ([AUDIO.md](AUDIO.md), "Hardware results").
+- [x] **Question by voice, answer on the panel (NOTE4):** hold OK, speak, release; one HTTPS
+  POST with the recording, the answer is a screen ([INTERACTIVE.md](INTERACTIVE.md),
+  "Push-to-talk"). It needs no WSS relay and no playback. Built (`crates/zectrix-voice`,
+  `apps/note4/src/voice.rs`); runs on the NOTE4 (2026-12-29).
 - [ ] **V2, relay transport:** a WSS client on the device and a relay that echoes the audio
   back. Tests the transport, device keys and latency.
 - [ ] **V3, fast mode:** the relay connects to a realtime speech model and runs its tool calls.

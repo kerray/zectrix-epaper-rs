@@ -1,0 +1,16 @@
+[package]
+name = "zectrix-voice"
+version = "0.1.0"
+edition.workspace = true
+description = "Push-to-talk logic for the ZECTRIX NOTE4: the recording, its base64 upload body and what to do when the upload fails (host-tested)"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+zectrix-board.workspace = true
+zectrix-net.workspace = true
+
+[dev-dependencies]
+embassy-futures.workspace = true
+embedded-io-async.workspace = true

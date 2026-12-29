@@ -13,4 +13,5 @@ default = []
 hal = ["dep:esp-hal"]
 
 [dependencies]
+heapless.workspace = true
 esp-hal = { workspace = true, optional = true }

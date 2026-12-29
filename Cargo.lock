@@ -112,7 +112,6 @@ dependencies = [
  "esp-hal",
  "esp-println",
  "esp-storage",
- "heapless 0.9.3",
  "log",
  "zectrix-board",
 ]
@@ -2231,19 +2230,30 @@ name = "note4"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "embassy-executor",
+ "embassy-futures",
+ "embassy-net",
+ "embassy-time",
  "embedded-graphics",
  "embedded-hal 1.0.0",
+ "es8311",
  "esp-alloc",
- "esp-backtrace",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-println",
+ "esp-radio",
+ "esp-radio-rtos-driver",
+ "esp-rtos",
  "heapless 0.9.3",
  "log",
+ "mbedtls-rs",
  "ssd2683",
  "static_cell",
+ "tinyrlibc",
  "zectrix-board",
+ "zectrix-net",
  "zectrix-screen",
+ "zectrix-voice",
 ]
 
 [[package]]
@@ -3475,6 +3485,7 @@ name = "zectrix-board"
 version = "0.1.0"
 dependencies = [
  "esp-hal",
+ "heapless 0.9.3",
 ]
 
 [[package]]
@@ -3482,15 +3493,18 @@ name = "zectrix-net"
 version = "0.1.0"
 dependencies = [
  "embassy-executor",
+ "embassy-futures",
  "embassy-net",
  "embassy-net-driver",
  "embassy-time",
+ "embedded-io-async 0.7.0",
  "esp-hal",
  "esp-radio",
  "esp-rtos",
  "heapless 0.9.3",
  "log",
  "mbedtls-rs",
+ "smoltcp",
  "static_cell",
 ]
 
@@ -3503,6 +3517,16 @@ dependencies = [
  "embedded-hal 1.0.0",
  "heapless 0.9.3",
  "ssd2683",
+]
+
+[[package]]
+name = "zectrix-voice"
+version = "0.1.0"
+dependencies = [
+ "embassy-futures",
+ "embedded-io-async 0.7.0",
+ "zectrix-board",
+ "zectrix-net",
 ]
 
 [[package]]

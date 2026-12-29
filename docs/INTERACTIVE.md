@@ -5,10 +5,10 @@ item. Example screens: a calendar, home lights, weather, and the last voice answ
 code. This only works because the mono panel can redraw part of the screen. The four-colour
 NOTE4C stays a frame board with full refreshes only.
 
-Status, 2026-10-23: I1 (driver) is done and host-tested. I2 (lab screen in `apps/note4`) is
-built but not yet run on hardware, so nothing below is measured yet; the numbers to collect
-are in "Measurements". The host-testable part of I3 (bundle and patch parser, cursor,
-refresh policy, buttons, session timer) is in `crates/zectrix-screen`, see "Device logic".
+Status, 2026-12-29: menus, server screens with rows to press, the timed home screen and
+push-to-talk run on a NOTE4. Patches, `/event` and an example server are still open, and the
+table in "Measurements" is not filled in. The host-tested logic is in
+`crates/zectrix-screen` and `crates/zectrix-voice`.
 
 ## What the panel can do
 
@@ -95,7 +95,7 @@ screen but too slow for every Up/Down press. So:
 | --- | --- |
 | Up / Down short | move the selection (wraps) |
 | OK short | act on the selected item |
-| OK held (> 0.4 s) | push-to-talk (planned voice assistant, see [ROADMAP.md](ROADMAP.md)) |
+| OK held (> 0.4 s) | push-to-talk, see "Push-to-talk" below |
 | Up held (> 1 s) | back to the screen list |
 | Down held 3 s | off (the vendor convention) |
 
@@ -132,6 +132,64 @@ screen but too slow for every Up/Down press. So:
 - The NOTE4C keeps voice audio-only. At most, it shows a small marker on its next scheduled
   refresh.
 
+## Push-to-talk
+
+Runs on a NOTE4 (2026-12-29). Hold OK on any
+screen, or hold the OK press that wakes the device; speak after the beep; release. The answer
+arrives as a screen.
+
+| What happens | Beep | LED | Panel |
+| --- | --- | --- | --- |
+| OK held 0.4 s: audio on, recording | one high note, ~0.6 s after the press; speak after it | blinks (it is steady while the device is awake) | unchanged |
+| OK released, or 30 s passed: upload starts at once | two low notes | steady | unchanged |
+| The server has the whole question | – | steady | "Question sent. Waiting for the answer" |
+| Answer | – | steady | the answer's screen; OK goes to the menu, OK held asks again |
+| Released before 0.5 s of speech, or Up/Down pressed while recording | two low notes | steady | unchanged; nothing is sent |
+| Recording failed | long buzz (none if the codec does not answer) | steady | the reason |
+
+- **The recorder is its own thread** (`apps/note4/src/voice.rs`), above the main task and
+  below the Wi-Fi driver. A panel refresh blocks the main task for ~0.8 s and TLS for long
+  stretches, but the audio DMA rings hold only 128 ms. The thread also watches OK itself, so
+  a hold is noticed during a refresh or a fetch. A tap still acts through the main loop.
+- **No beep means not listening.** That is the case while a question is being sent or
+  answered, in the refresh lab, and while the device goes to sleep or refreshes home on a
+  timer. If OK is still held when it falls asleep, it wakes at once and records then.
+- **If the audio stream ever stops** after the beep (a DMA ring ran over), the recording ends
+  with the long buzz and a message. A question with a hole in it is never sent.
+- **Wake with OK held:** recording and the Wi-Fi join run side by side. The panel is not
+  touched before the answer or, if Wi-Fi needs more than 3 s after the release, a "Waiting
+  for Wi-Fi" screen. If Wi-Fi fails while they speak, the recording ends at once.
+- **The audio rail waits for the radio's calibration** (the start of Wi-Fi, before the start
+  beep), so switching on codec and amplifier cannot disturb it.
+- **"Question sent" is drawn only after the server acknowledged the upload**, because a
+  refresh stops the network for ~0.8 s.
+- Codec, amplifier and rail are on only from the hold to the end of the last beep. Every way
+  into deep sleep waits for them to be off; the panic handler cuts them.
+
+### Voice request
+
+`POST <base>/voice?device=note4`, where the path is `SCREEN_URL` with its last segment
+replaced by `voice` (or set `VOICE_URL`, on the same host and port). Headers as for a screen
+(`Authorization`, `X-Net`, `X-Battery-mV`) plus `Content-Type: text/plain` and
+`Content-Length`.
+
+- **Body:** standard base64 with padding, in one line, of mono PCM16 LE at 16 kHz without a
+  WAV header; at most 30 s = 1,280,000 characters. It is encoded while it is sent.
+- **Answer:** `200` with a screen bundle. It needs no rows and no `X-Screen`. Any other status
+  is an error; the device shows a short text for 400, 401, 404, 413, 415, 429 and 503.
+- **Limits:** 30 s to connect, 90 s for the upload, then 90 s for the answer.
+- **Never sent twice.** It is tried again (three times in all) only while nothing of the
+  request has left. After a lost connection or a timeout the device says so and fetches
+  `screen=answer`, which should show how the last question ended. After a lost connection it
+  first waits 15 s, because the server may still be working.
+
+### Memory
+
+- **PSRAM** (not part of the heap): the recording 1,920,000 B (30 s of stereo frames), the
+  TCP send buffer for the upload 32 KB, the screen bundle 40 KB.
+- **Internal RAM:** the DMA rings 16 KB and the recorder's 8 KB stack, paid for by moving the
+  bundle buffer to PSRAM. The heap grew from 176 to 188 KB for that stack.
+
 ## Protocol (draft v2)
 
 Transport, auth and the device-health headers are the same as the v1
@@ -163,7 +221,42 @@ leftmost pixel, top line first, `w/8` bytes per line.
     rectangle or `selected`, a short or long body) and keeps the current screen.
 
   A full-width 40 px row strip is 2,000 B, so a 10-row list is about 35 KB in total.
-- `POST <base>/event` with `{"screen":…, "row":…, "action":"ok"}` → one of:
+- **Pressing a row (implemented):** a screen whose rows do something is sent with
+  `X-Screen: <id>` (letters, digits, `_`, `-`; at most 24). OK on row `n` then sends
+  `POST <base>/screen?device=note4&screen=<id>&row=<n>` with an empty body, where `n` is the
+  bundle's row index. The answer is a whole new bundle, possibly of another screen (its own
+  `X-Screen` says which). The device never repeats a failed press, because it may have
+  taken effect. Without `X-Screen`, OK goes back to the menu. Up held always goes back.
+  A press answered with `204` (no body) leaves the server screen for the menu: a server
+  can offer a Back row that way. Label it with the Up-held shortcut too, since OK on an
+  action screen acts and does not go back.
+- **Device report (implemented):** every fetch carries `X-Net` with how this wake's Wi-Fi
+  join went, at most 60 characters (`zectrix_net::report`), e.g.
+  `join 6120 ip 4100 ch6 -50dBm hx a3 e205 m41 wK2 f4/9`. Servers may log it; it never
+  changes the answer. A failed join is not reported (it is shown on the panel).
+
+  | Part | Meaning |
+  | --- | --- |
+  | `join`, `ip` | ms until associated, then ms until the DHCP lease (with any rejoin) |
+  | `ch`, `dBm` | channel and signal |
+  | `hint` / `hx` | the access point of the last wake was joined directly / that failed; absent: none known |
+  | `a3` | association attempts, the direct one included (9: nine or more) |
+  | `e205` | only with more than one attempt: reason of the last failure (802.11 code; from 200 ESP-IDF's `wifi_err_reason_t`, e.g. 201 not found, 205 connection failed, 208/209 association comeback / SA query); 0: timed out without one, 1: other |
+  | `m41` | least free heap since the start, KiB |
+  | `wK2` | started by `R` reset, `T` timer, `K` OK; then the recorder: `0` no thread, `1` idle, `2` audio was on before the lease |
+  | `f4/9` | frames sent / received until the lease (99: or more) |
+
+  A timed wake starts no recorder (`wT0`). The idle thread does not slow the join: eight
+  timed wakes, four with it and four without, all joined in 650–657 ms (2026-12-29).
+- **Battery (implemented):** `X-Battery-mV: 3912`, as in [FRAME_PROTOCOL.md](FRAME_PROTOCOL.md):
+  the last reading in millivolts, normally from the end of the previous wake, because the
+  ADC must not be read before Wi-Fi is up. Absent after power-on or without a plausible
+  reading. A server can draw it on the home screen.
+- **Retries (implemented):** a fetch is tried up to three times, rejoining Wi-Fi when it
+  dropped, but only while the request had not been sent (DNS, connect or TLS failed).
+  DNS asks every server of the DHCP lease, and after 3 s without an answer the address
+  that answered earlier in this wake is used (the certificate is still checked).
+- *Planned, with patches:* `POST <base>/event` with `{"screen":…, "row":…, "action":"ok"}` → one of:
   - `200` + a new screen bundle;
   - `200` + `application/x-note4-patch`:
 
@@ -285,5 +378,13 @@ whole rows.
   (host-tested); an example server with a dummy list. The host-tested core is done
   (`crates/zectrix-screen`, `tools/screen-bundle.py`); firmware wiring, the HTTP part and
   the example server are open.
-- **I4, screens:** an action screen (lights), then a calendar and the screen list.
-- **I5, last answer:** after the voice track, the answer record and the QR screen.
+- **I4, screens:** an action screen (lights), then a calendar and the screen list. The
+  home screen with timed refresh, pressing rows, the pressed-row mark and Back rows
+  (`204`) run on the NOTE4 (2026-12-20); patches and `/event` are still planned.
+- **Wake speed:** the station keeps the access point's channel and BSSID in RTC memory
+  and joins it directly after deep sleep, for at most 4 s; then it joins by name at once.
+  It scans by itself only after that failed too. Before deep sleep it leaves the access
+  point properly. Measure the gain from `X-Net` before tuning further (TLS session
+  resumption and server render time are the next candidates).
+- **I5, voice and last answer:** push-to-talk (see "Push-to-talk") runs on the NOTE4
+  (2026-12-29); the last answer is a server screen (`screen=answer`).

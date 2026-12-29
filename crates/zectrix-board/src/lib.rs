@@ -13,4 +13,6 @@ pub mod battery;
 pub mod pins;
 
 #[cfg(feature = "hal")]
+pub mod audio_hal;
+#[cfg(feature = "hal")]
 pub mod power;

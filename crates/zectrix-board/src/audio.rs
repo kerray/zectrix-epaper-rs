@@ -7,10 +7,18 @@
 //! The ES8311 is mono: it plays slot 0 (both slots get the same sample) and records the
 //! mic into one slot; with the DAC reference on, the other slot carries the playback.
 
+use heapless::Deque;
+
 /// Sample rate of the audio bus (both directions).
 pub const SAMPLE_RATE: u32 = 16_000;
 /// Bytes per stereo 16-bit frame.
 pub const FRAME_BYTES: usize = 4;
+
+/// Each DMA ring: 8 KiB = 2048 frames = 128 ms, in 1 KiB descriptors.
+pub const DMA_BYTES: usize = 8 * 1024;
+pub const DMA_CHUNK: usize = 1024;
+/// Worst-case delay between pushing a frame to TX and hearing it.
+pub const TX_LATENCY_FRAMES: u32 = (DMA_BYTES / FRAME_BYTES) as u32;
 
 /// A stereo frame from its two 16-bit slots.
 pub const fn frame(slot0: i16, slot1: i16) -> [u8; FRAME_BYTES] {
@@ -139,7 +147,64 @@ impl Iterator for ToneGen {
     }
 }
 
-/// The beeps the loopback app plays.
+/// What goes out on TX: queued beeps first, then playback, otherwise silence.
+pub struct Playout {
+    tones: Deque<Tone, 8>,
+    current: Option<ToneGen>,
+    /// Frames pushed to TX so far.
+    pub pushed: u32,
+    /// `pushed` at the last non-silent frame.
+    pub last_sound: u32,
+}
+
+impl Default for Playout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Playout {
+    pub const fn new() -> Self {
+        Self {
+            tones: Deque::new(),
+            current: None,
+            pushed: 0,
+            last_sound: 0,
+        }
+    }
+
+    /// Play `tones` after what is queued already. Tones that do not fit are dropped.
+    pub fn queue(&mut self, tones: &[Tone]) {
+        for t in tones {
+            if self.tones.push_back(*t).is_err() {
+                break;
+            }
+        }
+    }
+
+    pub fn tones_pending(&self) -> bool {
+        self.current.is_some() || !self.tones.is_empty()
+    }
+
+    /// The next beep sample, if a beep is playing.
+    pub fn next_tone(&mut self) -> Option<i16> {
+        loop {
+            if let Some(s) = self.current.as_mut().and_then(Iterator::next) {
+                return Some(s);
+            }
+            // Finished (or none): clear it, so `tones_pending` turns false.
+            self.current = self.tones.pop_front().map(ToneGen::new);
+            self.current.as_ref()?;
+        }
+    }
+
+    /// True once everything pushed so far has had time to play.
+    pub fn drained(&self) -> bool {
+        !self.tones_pending() && self.pushed.wrapping_sub(self.last_sound) > TX_LATENCY_FRAMES
+    }
+}
+
+/// The beeps the apps play.
 pub mod beeps {
     use super::Tone;
 
@@ -212,6 +277,26 @@ mod tests {
             .filter(|w| (w[0] < 0) != (w[1] < 0))
             .count();
         assert!((195..=205).contains(&crossings), "{crossings}");
+    }
+
+    #[test]
+    fn playout_plays_the_queue_then_drains() {
+        let mut out = Playout::new();
+        assert!(!out.tones_pending());
+        out.queue(beeps::STOP);
+        let mut n = 0;
+        while let Some(s) = out.next_tone() {
+            n += 1;
+            out.pushed += 1;
+            if s != 0 {
+                out.last_sound = out.pushed;
+            }
+        }
+        assert_eq!(n, beeps::STOP.iter().map(Tone::frames).sum::<u32>());
+        assert!(!out.tones_pending() && !out.drained());
+        // Silence pushes the last beep out of the ring.
+        out.pushed += TX_LATENCY_FRAMES + 1;
+        assert!(out.drained());
     }
 
     #[test]
