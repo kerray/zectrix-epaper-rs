@@ -159,6 +159,8 @@ arrives as a screen.
 - **Wake with OK held:** recording and the Wi-Fi join run side by side. The panel is not
   touched before the answer or, if Wi-Fi needs more than 3 s after the release, a "Waiting
   for Wi-Fi" screen. If Wi-Fi fails while they speak, the recording ends at once.
+- **The audio rail waits for the radio's calibration** (the start of Wi-Fi, before the start
+  beep), so switching on codec and amplifier cannot disturb it.
 - **"Question sent" is drawn only after the server acknowledged the upload**, because a
   refresh stops the network for ~0.8 s.
 - Codec, amplifier and rail are on only from the hold to the end of the last beep. Every way
@@ -229,9 +231,23 @@ leftmost pixel, top line first, `w/8` bytes per line.
   can offer a Back row that way. Label it with the Up-held shortcut too, since OK on an
   action screen acts and does not go back.
 - **Device report (implemented):** every fetch carries `X-Net` with how this wake's Wi-Fi
-  join went, e.g. `join 812 ip 640 ch6 -46dBm hint` (association and DHCP time in ms,
-  channel, signal, and `hint` when the join went straight to the access point of the
-  last wake). Servers may log it; it never changes the answer.
+  join went, at most 60 characters (`zectrix_net::report`), e.g.
+  `join 6120 ip 4100 ch6 -50dBm hx a3 e205 m41 wK2 f4/9`. Servers may log it; it never
+  changes the answer. A failed join is not reported (it is shown on the panel).
+
+  | Part | Meaning |
+  | --- | --- |
+  | `join`, `ip` | ms until associated, then ms until the DHCP lease (with any rejoin) |
+  | `ch`, `dBm` | channel and signal |
+  | `hint` / `hx` | the access point of the last wake was joined directly / that failed; absent: none known |
+  | `a3` | association attempts, the direct one included (9: nine or more) |
+  | `e205` | only with more than one attempt: reason of the last failure (802.11 code; from 200 ESP-IDF's `wifi_err_reason_t`, e.g. 201 not found, 205 connection failed, 208/209 association comeback / SA query); 0: timed out without one, 1: other |
+  | `m41` | least free heap since the start, KiB |
+  | `wK2` | started by `R` reset, `T` timer, `K` OK; then the recorder: `0` no thread, `1` idle, `2` audio was on before the lease |
+  | `f4/9` | frames sent / received until the lease (99: or more) |
+
+  Every other timed wake runs the idle recorder thread (`wT1`) without ever recording, to
+  compare with `wT0`; see `recorder_test` in `apps/note4/src/main.rs`.
 - **Battery (implemented):** `X-Battery-mV: 3912`, as in [FRAME_PROTOCOL.md](FRAME_PROTOCOL.md):
   the last reading in millivolts, normally from the end of the previous wake, because the
   ADC must not be read before Wi-Fi is up. Absent after power-on or without a plausible
@@ -366,8 +382,9 @@ whole rows.
   home screen with timed refresh, pressing rows, the pressed-row mark and Back rows
   (`204`) run on the NOTE4 (2026-12-20); patches and `/event` are still planned.
 - **Wake speed:** the station keeps the access point's channel and BSSID in RTC memory
-  and joins it directly after deep sleep (no 2 s settle, no scans), with a 4 s fallback
-  to the full scan. Measure the gain from `X-Net` before tuning further (TLS session
+  and joins it directly after deep sleep, for at most 4 s; then it joins by name at once.
+  It scans by itself only after that failed too. Before deep sleep it leaves the access
+  point properly. Measure the gain from `X-Net` before tuning further (TLS session
   resumption and server render time are the next candidates).
 - **I5, voice and last answer:** push-to-talk (see "Push-to-talk") is built and waits for
   its first hardware run; the last answer is a server screen (`screen=answer`).

@@ -90,7 +90,12 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
   station associated but without a DHCP lease. Both apps therefore keep the reading in RTC
   memory and send it as `X-Battery-mV` on the next wake.
 - TX power 20 dBm (`set_max_tx_power(80)`); 15 dBm gave `AuthenticationExpired` at -79 dBm.
-- The first scan right after the radio starts can come back empty; wait ~2 s.
+- The first scan right after the radio starts can come back empty; wait ~2 s. The join
+  itself need not wait: the driver searches the channels, and a failed try is repeated.
+- Leave the access point (`wifi::leave`) before deep sleep, or it keeps the old association.
+- esp-radio's event queue holds 2 events by default and drops new ones when full; give every
+  wait for the driver a timeout.
+- smoltcp repeats a lost DHCP DISCOVER only after 10 s and a REQUEST after 5 s.
 - Typical run: associate ~1-3 s, DHCP ~0.1 s.
 
 ### M2: NOTE4C frame client ✅
