@@ -28,6 +28,7 @@ hal = [
 
 [dependencies]
 heapless.workspace = true
+embedded-io-async.workspace = true
 esp-hal = { workspace = true, optional = true }
 esp-radio = { workspace = true, optional = true }
 esp-rtos = { workspace = true, optional = true }
@@ -39,3 +40,6 @@ embassy-time = { workspace = true, optional = true }
 mbedtls-rs = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 static_cell = { workspace = true, optional = true }
+
+[dev-dependencies]
+embassy-futures.workspace = true

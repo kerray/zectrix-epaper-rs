@@ -1,7 +1,7 @@
 //! Minimal HTTP/1.1 client pieces for fetching one resource per connection.
 //!
-//! The device only does `GET`, and `POST` without a body, with `Connection: close`, so this module only needs to
-//! write a request and parse a response head. The body is either `Content-Length` bytes or
+//! The device does `GET` and `POST` with `Connection: close`, so this module only needs to
+//! write a request head and parse a response head (`exchange` moves the bodies). The body is either `Content-Length` bytes or
 //! everything up to the close. The request line says HTTP/1.0 (with a `Host` header), so a
 //! conforming server never answers with chunked transfer encoding; if one does anyway,
 //! [`parse_head`] rejects it rather than decoding it.
@@ -92,7 +92,20 @@ pub fn parse_https_url(url: &str) -> Option<HttpsUrl<'_>> {
     Some(HttpsUrl { host, port, path })
 }
 
-/// The request methods the device uses. `Post` has an empty body.
+/// The path (and query) of `name` next to the resource `path` points at: the last path
+/// segment is replaced and the query kept, so `/a/screen?device=x` and `voice` give
+/// `/a/voice?device=x`. `None` if it does not fit or `path` does not start with `/`.
+pub fn sibling_path<const N: usize>(path: &str, name: &str) -> Option<heapless::String<N>> {
+    let query = path.find('?').unwrap_or(path.len());
+    let dir = path[..query].rfind('/')? + 1;
+    let mut out = heapless::String::new();
+    for part in [&path[..dir], name, &path[query..]] {
+        out.push_str(part).ok()?;
+    }
+    Some(out)
+}
+
+/// The request methods the device uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -107,10 +120,11 @@ pub fn write_get<const N: usize>(
     path: &str,
     extra: &[(&str, &str)],
 ) -> core::fmt::Result {
-    write_request(out, Method::Get, host, port, path, extra)
+    write_request(out, Method::Get, host, port, path, 0, extra)
 }
 
-/// Write a request into `out`. `extra` headers are written verbatim, one per entry,
+/// Write a request head into `out`. A `POST` announces `body_len` bytes in
+/// `Content-Length` (0 = no body); a `GET` has none. `extra` headers are written verbatim, one per entry,
 /// for example `("If-None-Match", "\"abc\"")` or `("Authorization", "Bearer …")`.
 /// The `Host` header carries the port only when it is not 443.
 ///
@@ -122,6 +136,7 @@ pub fn write_request<const N: usize>(
     host: &str,
     port: u16,
     path: &str,
+    body_len: usize,
     extra: &[(&str, &str)],
 ) -> core::fmt::Result {
     let verb = match method {
@@ -141,8 +156,7 @@ pub fn write_request<const N: usize>(
     out.push_str("Accept-Encoding: identity\r\nConnection: close\r\n")
         .map_err(|_| core::fmt::Error)?;
     if method == Method::Post {
-        out.push_str("Content-Length: 0\r\n")
-            .map_err(|_| core::fmt::Error)?;
+        write!(out, "Content-Length: {body_len}\r\n")?;
     }
     for (name, value) in extra {
         write!(out, "{name}: {value}\r\n")?;
@@ -250,12 +264,49 @@ mod tests {
     #[test]
     fn writes_post_without_body() {
         let mut s: heapless::String<256> = heapless::String::new();
-        write_request(&mut s, Method::Post, "example.com", 443, "/s?row=1", &[]).unwrap();
+        write_request(&mut s, Method::Post, "example.com", 443, "/s?row=1", 0, &[]).unwrap();
         assert!(s.starts_with("POST /s?row=1 HTTP/1.0\r\n"));
         assert!(s.contains("\r\nContent-Length: 0\r\n"));
         let mut s: heapless::String<256> = heapless::String::new();
         write_get(&mut s, "example.com", 443, "/", &[]).unwrap();
         assert!(!s.contains("Content-Length"));
+    }
+
+    #[test]
+    fn writes_post_with_body_length() {
+        let mut s: heapless::String<256> = heapless::String::new();
+        write_request(
+            &mut s,
+            Method::Post,
+            "example.com",
+            443,
+            "/voice?device=note4",
+            1_280_000,
+            &[("Content-Type", "text/plain")],
+        )
+        .unwrap();
+        assert!(s.contains("\r\nContent-Length: 1280000\r\n"));
+        assert!(s.contains("\r\nContent-Type: text/plain\r\n"));
+        assert_eq!(s.matches("Content-Length").count(), 1);
+    }
+
+    #[test]
+    fn sibling_paths() {
+        let voice = |p: &str| sibling_path::<64>(p, "voice");
+        assert_eq!(
+            voice("/a/b/screen?device=note4").as_deref(),
+            Some("/a/b/voice?device=note4")
+        );
+        assert_eq!(voice("/screen").as_deref(), Some("/voice"));
+        assert_eq!(voice("/").as_deref(), Some("/voice"));
+        // A slash in the query is not a path separator.
+        assert_eq!(voice("/s?x=/a/b").as_deref(), Some("/voice?x=/a/b"));
+        assert_eq!(voice("no-slash"), None);
+        assert_eq!(
+            sibling_path::<8>("/a/screen", "voice"),
+            Some("/a/voice".try_into().unwrap())
+        );
+        assert_eq!(sibling_path::<7>("/a/screen", "voice"), None);
     }
 
     #[test]
