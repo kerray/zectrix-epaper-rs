@@ -33,26 +33,22 @@ use es8311::{Config as CodecConfig, Es8311};
 use esp_backtrace as _;
 use esp_bootloader_esp_idf::partitions;
 use esp_hal::{
-    Blocking,
     clock::CpuClock,
     delay::Delay,
-    dma::{DmaRxStreamBuf, DmaTxStreamBuf},
     dma_rx_stream_buffer, dma_tx_stream_buffer,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
-    i2s::master::{
-        Channels, DataFormat, I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig,
-    },
     main,
     psram::{Psram, PsramConfig, PsramMode},
     time::{Duration, Instant, Rate},
 };
 use esp_storage::FlashStorage;
-use heapless::Deque;
 use log::{error, info, warn};
 use zectrix_board::audio::{
-    FRAME_BYTES, SAMPLE_RATE, SlotLevels, Tone, ToneGen, beeps, frame, slots,
+    DMA_BYTES, DMA_CHUNK, FRAME_BYTES, Playout, SAMPLE_RATE, SlotLevels, TX_LATENCY_FRAMES, Tone,
+    beeps, frame, slots,
 };
+use zectrix_board::audio_hal::{self, I2sParts, Streams};
 use zectrix_board::pins;
 use zectrix_board::power::{self, AudioPower, PowerLatch};
 
@@ -71,11 +67,6 @@ fn custom_halt() -> ! {
 const MAX_RECORD_FRAMES: usize = 30 * SAMPLE_RATE as usize;
 /// Deep sleep after this long without a button press.
 const IDLE_SLEEP: Duration = Duration::from_secs(60);
-/// Each DMA ring: 8 KiB = 2048 frames = 128 ms, in 1 KiB descriptors.
-const DMA_BYTES: usize = 8 * 1024;
-const DMA_CHUNK: usize = 1024;
-/// Worst-case delay between pushing a frame to TX and hearing it.
-const TX_LATENCY_FRAMES: u32 = (DMA_BYTES / FRAME_BYTES) as u32;
 /// No RX data for this long means the I2S stream stalled; it is restarted.
 const STALL: Duration = Duration::from_millis(500);
 const BUTTON_POLL: Duration = Duration::from_millis(10);
@@ -83,9 +74,6 @@ const VOLUME_DEFAULT: u8 = 70;
 const VOLUME_STEP: u8 = 10;
 /// The codec rail needs a moment before the first I2C transfer.
 const RAIL_SETTLE_MS: u32 = 20;
-
-type RxTransfer = I2sRxDmaTransfer<'static, Blocking, DmaRxStreamBuf>;
-type TxTransfer = I2sTxDmaTransfer<'static, Blocking, DmaTxStreamBuf>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -99,57 +87,6 @@ enum Mode {
         pos: usize,
         slot: usize,
     },
-}
-
-/// What goes out on TX: queued beeps first, then playback, otherwise silence.
-struct Playout {
-    tones: Deque<Tone, 8>,
-    current: Option<ToneGen>,
-    /// Frames pushed to TX so far.
-    pushed: u32,
-    /// `pushed` at the last non-silent frame.
-    last_sound: u32,
-}
-
-impl Playout {
-    fn new() -> Self {
-        Self {
-            tones: Deque::new(),
-            current: None,
-            pushed: 0,
-            last_sound: 0,
-        }
-    }
-
-    fn queue(&mut self, tones: &[Tone]) {
-        for t in tones {
-            if self.tones.push_back(*t).is_err() {
-                warn!("tone queue full");
-                break;
-            }
-        }
-    }
-
-    fn tones_pending(&self) -> bool {
-        self.current.is_some() || !self.tones.is_empty()
-    }
-
-    /// The next beep sample, if a beep is playing.
-    fn next_tone(&mut self) -> Option<i16> {
-        loop {
-            if let Some(s) = self.current.as_mut().and_then(Iterator::next) {
-                return Some(s);
-            }
-            // Finished (or none): clear it, so `tones_pending` turns false.
-            self.current = self.tones.pop_front().map(ToneGen::new);
-            self.current.as_ref()?;
-        }
-    }
-
-    /// True once everything pushed so far has had time to play.
-    fn drained(&self) -> bool {
-        !self.tones_pending() && self.pushed.wrapping_sub(self.last_sound) > TX_LATENCY_FRAMES
-    }
 }
 
 /// Timing of the streaming loop while recording or playing, logged at the end of each.
@@ -171,79 +108,6 @@ impl LoopStats {
             "{what} loop: max pass {} us, max rx {} B, max tx {} B (ring {} B), stalls {}",
             self.max_pass_us, self.max_rx_bytes, self.max_tx_bytes, DMA_BYTES, self.stalls
         );
-    }
-}
-
-/// The two streaming DMA transfers. Kept together so a stall can restart both.
-struct Streams {
-    rx: Option<RxTransfer>,
-    tx: Option<TxTransfer>,
-    /// Bytes of an RX frame split across two pops. esp-hal starts RX with an EOF count
-    /// that is not a whole number of frames, so a DMA descriptor can end mid-frame.
-    /// Dropping the remainder shifted the stream by one sample, which swapped the two
-    /// slots every 1024 frames (measured: playback of one slot had 60 ms gaps).
-    rx_partial: [u8; FRAME_BYTES],
-    rx_partial_len: usize,
-}
-
-impl Streams {
-    fn start(
-        rx: I2sRx<'static, Blocking>,
-        tx: I2sTx<'static, Blocking>,
-        rx_buf: DmaRxStreamBuf,
-        tx_buf: DmaTxStreamBuf,
-    ) -> Self {
-        // RX first: it is a slave of TX's clocks (signal loopback) and waits for them.
-        let rx = rx.read(rx_buf).map_err(|(e, ..)| e).expect("I2S RX start");
-        // The TX ring starts full of zeros (silence).
-        let tx = tx.write(tx_buf).map_err(|(e, ..)| e).expect("I2S TX start");
-        Self {
-            rx: Some(rx),
-            tx: Some(tx),
-            rx_partial: [0; FRAME_BYTES],
-            rx_partial_len: 0,
-        }
-    }
-
-    /// Pop what RX has into `scratch` and hand each whole frame to `frame`, keeping a
-    /// frame split across pops for the next call. Returns the bytes popped.
-    fn pop_frames(
-        &mut self,
-        scratch: &mut [u8],
-        mut frame: impl FnMut([u8; FRAME_BYTES]),
-    ) -> usize {
-        let n = self.rx.as_mut().expect("rx running").pop(scratch);
-        for &b in &scratch[..n] {
-            self.rx_partial[self.rx_partial_len] = b;
-            self.rx_partial_len += 1;
-            if self.rx_partial_len == FRAME_BYTES {
-                self.rx_partial_len = 0;
-                frame(self.rx_partial);
-            }
-        }
-        n
-    }
-
-    fn tx(&mut self) -> &mut TxTransfer {
-        self.tx.as_mut().expect("tx running")
-    }
-
-    fn stop(
-        &mut self,
-    ) -> (
-        I2sRx<'static, Blocking>,
-        I2sTx<'static, Blocking>,
-        DmaRxStreamBuf,
-        DmaTxStreamBuf,
-    ) {
-        let (tx, tx_buf) = self.tx.take().expect("tx running").stop();
-        let (rx, rx_buf) = self.rx.take().expect("rx running").stop();
-        (rx, tx, rx_buf, tx_buf)
-    }
-
-    fn restart(&mut self) {
-        let (rx, tx, rx_buf, tx_buf) = self.stop();
-        *self = Self::start(rx, tx, rx_buf, tx_buf);
     }
 }
 
@@ -324,24 +188,15 @@ fn main() -> ! {
     // covers the codec setup below (about 60 short I2C transfers).
     let rx_buf = dma_rx_stream_buffer!(DMA_BYTES, DMA_CHUNK);
     let tx_buf = dma_tx_stream_buffer!(DMA_BYTES, DMA_CHUNK);
-    let i2s = I2s::new(
-        p.I2S0,
-        p.DMA_CH0,
-        TdmConfig::new_tdm_philips()
-            .with_signal_loopback(true)
-            .with_sample_rate(Rate::from_hz(SAMPLE_RATE))
-            .with_data_format(DataFormat::Data16Channel16)
-            .with_channels(Channels::STEREO),
-    )
-    .expect("I2S config")
-    .with_mclk(p.GPIO14);
-    let i2s_tx = i2s
-        .i2s_tx
-        .with_bclk(p.GPIO15)
-        .with_ws(p.GPIO38)
-        .with_dout(p.GPIO45)
-        .build();
-    let i2s_rx = i2s.i2s_rx.with_din(p.GPIO16).build();
+    let (i2s_rx, i2s_tx) = audio_hal::i2s_bus(I2sParts {
+        i2s: p.I2S0,
+        dma: p.DMA_CH0,
+        mclk: p.GPIO14,
+        bclk: p.GPIO15,
+        ws: p.GPIO38,
+        dout: p.GPIO45,
+        din: p.GPIO16,
+    });
     let mut streams = Streams::start(i2s_rx, i2s_tx, rx_buf, tx_buf);
 
     let i2c = I2c::new(

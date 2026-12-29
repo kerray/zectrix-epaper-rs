@@ -22,6 +22,5 @@ esp-println.workspace = true
 esp-storage = { version = "0.10.0", features = ["esp32s3"] }
 critical-section.workspace = true
 log.workspace = true
-heapless.workspace = true
 es8311.workspace = true
 zectrix-board = { workspace = true, features = ["hal"] }
