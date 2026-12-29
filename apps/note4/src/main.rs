@@ -821,21 +821,6 @@ fn show(
     }
 }
 
-/// Whether this timed wake runs the idle recorder thread: every other one does, though it
-/// never records then. Nobody is watching and nothing else differs, so `X-Net` (`wT1` against
-/// `wT0`) shows whether the thread alone slows the join. Remove once that is settled.
-#[cfg(screen_server)]
-fn recorder_test() -> bool {
-    // Arbitrary after power-up, which is fine: only the lowest bit counts.
-    #[esp_hal::ram(unstable(rtc_fast, persistent))]
-    static mut S_TIMED_WAKES: u32 = 0;
-    // SAFETY: called once per boot, by the main task.
-    unsafe {
-        S_TIMED_WAKES = S_TIMED_WAKES.wrapping_add(1);
-        S_TIMED_WAKES % 2 == 1
-    }
-}
-
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
@@ -860,7 +845,7 @@ async fn main(spawner: Spawner) -> ! {
     #[cfg(screen_server)]
     let upload_tx = buffers.upload_tx;
     #[cfg(screen_server)]
-    if (!timer_wake || recorder_test()) && !buffers.recording.is_empty() {
+    if !timer_wake && !buffers.recording.is_empty() {
         voice::start(
             voice::Parts {
                 i2c: p.I2C0,
@@ -878,7 +863,6 @@ async fn main(spawner: Spawner) -> ! {
             },
             buffers.recording,
             woke_by_ok,
-            !timer_wake,
         );
     }
     // Wi-Fi starts at boot in the background, so it is usually up by the time a server

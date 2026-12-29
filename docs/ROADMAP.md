@@ -129,10 +129,10 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
 - [x] **V1, audio loopback:** ES8311 setup over I2C, full-duplex I2S; record while OK is held
   and play it back; beeps. No network needed. `crates/es8311`, `apps/audio`; works on the
   NOTE4 ([AUDIO.md](AUDIO.md), "Hardware results").
-- [ ] **Question by voice, answer on the panel (NOTE4):** hold OK, speak, release; one HTTPS
+- [x] **Question by voice, answer on the panel (NOTE4):** hold OK, speak, release; one HTTPS
   POST with the recording, the answer is a screen ([INTERACTIVE.md](INTERACTIVE.md),
   "Push-to-talk"). It needs no WSS relay and no playback. Built (`crates/zectrix-voice`,
-  `apps/note4/src/voice.rs`); not yet tried on hardware.
+  `apps/note4/src/voice.rs`); runs on the NOTE4 (2026-12-29).
 - [ ] **V2, relay transport:** a WSS client on the device and a relay that echoes the audio
   back. Tests the transport, device keys and latency.
 - [ ] **V3, fast mode:** the relay connects to a realtime speech model and runs its tool calls.

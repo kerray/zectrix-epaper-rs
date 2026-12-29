@@ -5,10 +5,10 @@ item. Example screens: a calendar, home lights, weather, and the last voice answ
 code. This only works because the mono panel can redraw part of the screen. The four-colour
 NOTE4C stays a frame board with full refreshes only.
 
-Status, 2026-10-23: I1 (driver) is done and host-tested. I2 (lab screen in `apps/note4`) is
-built but not yet run on hardware, so nothing below is measured yet; the numbers to collect
-are in "Measurements". The host-testable part of I3 (bundle and patch parser, cursor,
-refresh policy, buttons, session timer) is in `crates/zectrix-screen`, see "Device logic".
+Status, 2026-12-29: menus, server screens with rows to press, the timed home screen and
+push-to-talk run on a NOTE4. Patches, `/event` and an example server are still open, and the
+table in "Measurements" is not filled in. The host-tested logic is in
+`crates/zectrix-screen` and `crates/zectrix-voice`.
 
 ## What the panel can do
 
@@ -134,7 +134,7 @@ screen but too slow for every Up/Down press. So:
 
 ## Push-to-talk
 
-Built, host-tested where possible, **not yet run on hardware** (2026-12-29). Hold OK on any
+Runs on a NOTE4 (2026-12-29). Hold OK on any
 screen, or hold the OK press that wakes the device; speak after the beep; release. The answer
 arrives as a screen.
 
@@ -246,8 +246,8 @@ leftmost pixel, top line first, `w/8` bytes per line.
   | `wK2` | started by `R` reset, `T` timer, `K` OK; then the recorder: `0` no thread, `1` idle, `2` audio was on before the lease |
   | `f4/9` | frames sent / received until the lease (99: or more) |
 
-  Every other timed wake runs the idle recorder thread (`wT1`) without ever recording, to
-  compare with `wT0`; see `recorder_test` in `apps/note4/src/main.rs`.
+  A timed wake starts no recorder (`wT0`). The idle thread does not slow the join: eight
+  timed wakes, four with it and four without, all joined in 650–657 ms (2026-12-29).
 - **Battery (implemented):** `X-Battery-mV: 3912`, as in [FRAME_PROTOCOL.md](FRAME_PROTOCOL.md):
   the last reading in millivolts, normally from the end of the previous wake, because the
   ADC must not be read before Wi-Fi is up. Absent after power-on or without a plausible
@@ -386,5 +386,5 @@ whole rows.
   It scans by itself only after that failed too. Before deep sleep it leaves the access
   point properly. Measure the gain from `X-Net` before tuning further (TLS session
   resumption and server render time are the next candidates).
-- **I5, voice and last answer:** push-to-talk (see "Push-to-talk") is built and waits for
-  its first hardware run; the last answer is a server screen (`screen=answer`).
+- **I5, voice and last answer:** push-to-talk (see "Push-to-talk") runs on the NOTE4
+  (2026-12-29); the last answer is a server screen (`screen=answer`).

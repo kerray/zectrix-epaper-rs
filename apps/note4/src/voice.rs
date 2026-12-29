@@ -147,8 +147,7 @@ static BUFFER: Mutex<Cell<(usize, usize)>> = Mutex::new(Cell::new((0, 0)));
 
 /// Start the recorder. Call once, after `esp_rtos::start`. With `woke_by_ok`, an OK that is
 /// still down counts as held since the chip woke; otherwise it must be released first.
-/// Without `listen` the thread runs but never records, until [`arm`].
-pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool, listen: bool) {
+pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool) {
     // SAFETY: see `Recorder::pin`; the main task drives the LED only at start and at sleep.
     let (pin, led) = unsafe { (GPIO0::steal(), GPIO3::steal()) };
     let pin = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
@@ -176,9 +175,7 @@ pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool, listen:
         led: Output::new(led, Level::Low, OutputConfig::default()), // on
         ok,
     });
-    if listen {
-        STATE.store(ARMED, Ordering::Release);
-    }
+    STATE.store(ARMED, Ordering::Release);
     STARTED.store(true, Ordering::Release);
     // SAFETY: the context is 'static and used by this one thread only. Everything in it may
     // move to another thread: owned peripherals, DMA rings and a pointer to a buffer whose

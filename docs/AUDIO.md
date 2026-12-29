@@ -7,7 +7,7 @@ speaker amplifier (8-pin, pinout matches an NS4150B). This page covers the drive
 and its DMA rings, `power::AudioPower`; `apps/note4` uses the same ones) and the
 loopback test app (`apps/audio`, voice milestone V1 in [ROADMAP.md](ROADMAP.md)).
 
-Status: built and host-tested; **not yet run on hardware**.
+Status: works on the NOTE4, see "Hardware results"; not tried on the NOTE4C.
 
 ## Pins and power
 
