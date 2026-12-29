@@ -6,6 +6,7 @@ members = [
     "crates/zectrix-board",
     "crates/zectrix-net",
     "crates/zectrix-screen",
+    "crates/zectrix-voice",
     "apps/note4",
     "apps/note4c",
     "apps/audio",
@@ -18,6 +19,7 @@ default-members = [
     "crates/zectrix-board",
     "crates/zectrix-net",
     "crates/zectrix-screen",
+    "crates/zectrix-voice",
 ]
 
 [workspace.package]
@@ -44,6 +46,7 @@ es8311 = { path = "crates/es8311" }
 zectrix-board = { path = "crates/zectrix-board" }
 zectrix-net = { path = "crates/zectrix-net" }
 zectrix-screen = { path = "crates/zectrix-screen" }
+zectrix-voice = { path = "crates/zectrix-voice" }
 # Networking (M1), versions per docs/RUST_RESEARCH.md and the esp-mbedtls ESP example.
 esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "esp-radio", "esp-alloc", "log-04"] }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32s3", "wifi", "esp-alloc", "unstable", "log-04"] }
