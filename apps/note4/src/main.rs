@@ -15,11 +15,13 @@
 //!   then shown with one refresh: three quick Downs cost two refreshes, not three.
 //! * After 60 s without a press the device goes to deep sleep, showing home (or, without a
 //!   server or a home screen, a sleep screen); OK wakes it.
+//! * OK held (> 0.4 s) on any screen, or while it wakes the device: push-to-talk. The
+//!   question is recorded ([`voice`]), sent to the server, and the answer's screen shown.
 //! * Down held 3 s switches it off (the power latch is released; on USB power it sleeps
 //!   instead).
 //!
-//! Lights, Calendar, Weather and Last answer are placeholders until the device fetches
-//! screens from a server (docs/INTERACTIVE.md, I3/I4). System holds local screens: device
+//! Lights, Calendar, Weather and Last answer come from the server
+//! (docs/INTERACTIVE.md, "Protocol"). System holds local screens: device
 //! info, a button test and the partial-refresh lab ([`lab`]).
 
 #![no_std]
@@ -38,6 +40,24 @@ mod input;
 mod lab;
 #[cfg(screen_server)]
 mod remote;
+#[cfg(screen_server)]
+mod voice;
+
+/// Without a server there is nobody to ask, so OK held does nothing.
+#[cfg(not(screen_server))]
+mod voice {
+    pub fn active() -> bool {
+        false
+    }
+
+    pub fn disarm() -> bool {
+        true
+    }
+
+    pub fn arm() {}
+
+    pub async fn shut_down() {}
+}
 
 use embassy_executor::Spawner;
 use embassy_time::Timer;
@@ -51,6 +71,7 @@ use esp_hal::{
     clock::CpuClock,
     delay::Delay,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+    psram::{Psram, PsramConfig, PsramMode},
     rtc_cntl::WakeupSource,
     spi::{
         Mode as SpiMode,
@@ -80,13 +101,30 @@ static FRAME: ConstStaticCell<MonoFrame> = ConstStaticCell::new(MonoFrame::new()
 static SHADOW: ConstStaticCell<MonoFrame> = ConstStaticCell::new(MonoFrame::new());
 /// The buttons, shared by the main loop and the panel driver's delay.
 static SAMPLER: StaticCell<Sampler> = StaticCell::new();
-/// The last screen bundle from the server (a 10-row list is about 35 KB).
-static BUNDLE: ConstStaticCell<[u8; BUNDLE_MAX]> = ConstStaticCell::new([0; BUNDLE_MAX]);
+/// The last screen bundle from the server (a 10-row list is about 35 KB), in PSRAM.
 const BUNDLE_MAX: usize = 40 * 1024;
 /// The home screen, kept apart from [`BUNDLE`] so opening a list does not lose it
 /// (a frame-only bundle is 15 008 bytes).
 static HOME_BUF: ConstStaticCell<[u8; HOME_MAX]> = ConstStaticCell::new([0; HOME_MAX]);
 const HOME_MAX: usize = 15 * 1024;
+/// TCP send buffer for spoken questions, in PSRAM. The 1 KiB of the other requests would
+/// allow one segment per round trip: a minute for a long question.
+#[cfg(screen_server)]
+const UPLOAD_TX: usize = 32 * 1024;
+/// The answer to a spoken question. Its id is what is fetched when the answer itself was
+/// lost.
+#[cfg(screen_server)]
+const VOICE: Source = Source {
+    id: "answer",
+    title: "Voice question",
+};
+/// Say that Wi-Fi is not up yet once a question has waited this long for it.
+#[cfg(screen_server)]
+const WIFI_PATIENCE_MS: u64 = 3_000;
+/// An OK that woke the device and is still down: how long after the start to wait for it
+/// to become a question (0.4 s) or a short press, before the menu is drawn.
+#[cfg(screen_server)]
+const WAKE_HOLD_MS: u64 = 700;
 /// The default screen.
 const HOME: Source = Source {
     id: "home",
@@ -141,12 +179,25 @@ enum View {
     /// The bundle in [`Ui::bundle`].
     Server(Source),
     Loading(Source),
+    /// A spoken question is on its way.
+    #[cfg(screen_server)]
+    Asking(Asking),
     /// Loading failed; [`Ui::error`] says why.
     Failed(Source),
     Asleep,
     Off,
     /// The previous run panicked; [`Ui::crash`] has the message.
     Crashed,
+}
+
+/// What a spoken question is waiting for.
+#[cfg(screen_server)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asking {
+    Wifi,
+    Answer,
+    /// The answer was lost ([`Ui::error`] says how); the last answer is fetched instead.
+    Lost,
 }
 
 const fn fetch(id: &'static str, title: &'static str) -> Action {
@@ -196,7 +247,8 @@ struct Ui {
     last_event: Option<Event>,
     levels: [bool; 3],
     /// The server screen: bundle bytes, length and selected row.
-    bundle: &'static mut [u8; BUNDLE_MAX],
+    /// Empty without PSRAM.
+    bundle: &'static mut [u8],
     bundle_len: usize,
     bundle_sel: Option<usize>,
     /// The shown server screen's id when OK on a row does something (`X-Screen`).
@@ -312,8 +364,36 @@ impl Ui {
                 let _ = lines[2].push_str("a few seconds the first time.");
                 src.title
             }
+            #[cfg(screen_server)]
+            View::Asking(step) => {
+                let text = match step {
+                    Asking::Wifi => ["Question recorded.", "Waiting for Wi-Fi...", ""],
+                    Asking::Answer => [
+                        "Question sent.",
+                        "Waiting for the answer,",
+                        "usually 10 to 20 seconds.",
+                    ],
+                    Asking::Lost => [
+                        &self.error,
+                        "The question is not sent again.",
+                        "Loading the last answer...",
+                    ],
+                };
+                for (line, text) in lines.iter_mut().zip(text) {
+                    let _ = line.push_str(text);
+                }
+                VOICE.title
+            }
             View::Failed(src) | View::Server(src) => {
-                let _ = lines[0].push_str("Could not load:");
+                #[cfg(screen_server)]
+                let voice = src == VOICE;
+                #[cfg(not(screen_server))]
+                let voice = false;
+                let _ = lines[0].push_str(if voice {
+                    "No answer:"
+                } else {
+                    "Could not load:"
+                });
                 let _ = lines[1].push_str(&self.error);
                 let _ = lines[2].push_str(&self.error_detail);
                 let _ = write!(lines[3], "free heap {} KB", esp_alloc::HEAP.free() / 1024);
@@ -428,6 +508,10 @@ impl Ui {
         if let Some(View::Loading(_)) = self.view {
             return Effect::None;
         }
+        #[cfg(screen_server)]
+        if let Some(View::Asking(_)) = self.view {
+            return Effect::None;
+        }
         if let Some(view) = self.view {
             if view == View::ButtonTest {
                 self.last_event = Some(event);
@@ -459,7 +543,7 @@ impl Ui {
             Outcome::Activate(Action::Sleep) => Effect::Sleep,
             o if o.page_changed() => Effect::Redraw(Update::NewScreen),
             o if o.redraw() => Effect::Redraw(Update::Change),
-            // Talk (OK held) comes with voice; Back on the root does nothing.
+            // The recorder handles Talk (OK held) itself; Back on the root does nothing.
             _ => Effect::None,
         }
     }
@@ -624,6 +708,13 @@ fn net_lines(net: &NetState, up_ms: u64) -> [Label; 4] {
     l
 }
 
+#[cfg(screen_server)]
+fn label(text: &str) -> Label {
+    let mut l = Label::new();
+    let _ = l.push_str(text);
+    l
+}
+
 /// The battery ADC, set up on the first read.
 enum BatteryAdc {
     Idle(
@@ -656,6 +747,60 @@ impl BatteryAdc {
     }
 }
 
+/// The buffers in the 8 MB PSRAM. It is not added to the heap: Wi-Fi, TLS and atomics must
+/// stay in internal RAM. All empty if the PSRAM does not answer.
+struct Buffers {
+    bundle: &'static mut [u8],
+    #[cfg(screen_server)]
+    upload_tx: &'static mut [u8],
+    #[cfg(screen_server)]
+    recording: &'static mut [u32],
+}
+
+impl Buffers {
+    fn new(psram: esp_hal::peripherals::PSRAM<'static>) -> Self {
+        let psram = Psram::new(
+            psram,
+            PsramConfig {
+                mode: PsramMode::OctalSpi,
+                ..PsramConfig::default()
+            },
+        );
+        let (base, size) = psram.raw_parts();
+        #[cfg(screen_server)]
+        let (tx, frames) = (UPLOAD_TX, zectrix_voice::MAX_FRAMES);
+        #[cfg(not(screen_server))]
+        let (tx, frames) = (0, 0);
+        let fits = size >= BUNDLE_MAX + tx + frames * size_of::<u32>();
+        info!("PSRAM {} KiB", size / 1024);
+        if !fits {
+            error!("not enough PSRAM: no server screens and no voice");
+            return Self {
+                bundle: &mut [],
+                #[cfg(screen_server)]
+                upload_tx: &mut [],
+                #[cfg(screen_server)]
+                recording: &mut [],
+            };
+        }
+        // SAFETY: mapped RAM that nothing else uses, handed out once (PSRAM is a singleton)
+        // in three parts that do not overlap; both sizes in front of the frames are
+        // multiples of 4. Any contents are valid for these types.
+        unsafe {
+            Self {
+                bundle: core::slice::from_raw_parts_mut(base, BUNDLE_MAX),
+                #[cfg(screen_server)]
+                upload_tx: core::slice::from_raw_parts_mut(base.add(BUNDLE_MAX), tx),
+                #[cfg(screen_server)]
+                recording: core::slice::from_raw_parts_mut(
+                    base.add(BUNDLE_MAX + tx).cast(),
+                    frames,
+                ),
+            }
+        }
+    }
+}
+
 /// Draw the current screen and show it with as small a refresh as the policy allows.
 fn show(
     ui: &mut Ui,
@@ -683,10 +828,41 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     // Wi-Fi and mbedtls allocate; the bootloader's RAM is free after boot.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 112 * 1024);
+    // 8 KiB of it are the recorder's stack.
+    esp_alloc::heap_allocator!(size: 124 * 1024);
     let timg0 = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
     let crashed = crash::take();
+    // OK or the timer (set to refresh home while asleep); empty after a reset.
+    let cause = esp_hal::system::wakeup_cause();
+    let timer_wake = cause.contains(WakeupSource::Timer);
+    let woke_by_ok = !cause.is_empty() && !timer_wake;
+    let buffers = Buffers::new(p.PSRAM);
+    // Before Wi-Fi: an OK that woke us and stays down is a question, recorded while Wi-Fi
+    // joins. A timed wake does not listen; OK held then wakes the device again right after.
+    #[cfg(screen_server)]
+    let upload_tx = buffers.upload_tx;
+    #[cfg(screen_server)]
+    if !timer_wake && !buffers.recording.is_empty() {
+        voice::start(
+            voice::Parts {
+                i2c: p.I2C0,
+                sda: p.GPIO47,
+                scl: p.GPIO48,
+                i2s: p.I2S0,
+                dma: p.DMA_CH0,
+                mclk: p.GPIO14,
+                bclk: p.GPIO15,
+                ws: p.GPIO38,
+                dout: p.GPIO45,
+                din: p.GPIO16,
+                rail: p.GPIO42,
+                amp: p.GPIO46,
+            },
+            buffers.recording,
+            woke_by_ok,
+        );
+    }
     // Wi-Fi starts at boot in the background, so it is usually up by the time a server
     // screen opens. The first poll initialises the radio before the panel is touched, as
     // on the NOTE4C.
@@ -721,10 +897,6 @@ async fn main(spawner: Spawner) -> ! {
     let mut net_up_ms = now_ms();
     #[cfg(not(screen_server))]
     let _ = spawner;
-    // OK or the timer (set to refresh home while asleep); empty after a reset.
-    let cause = esp_hal::system::wakeup_cause();
-    let timer_wake = cause.contains(WakeupSource::Timer);
-    let woke_by_ok = !cause.is_empty() && !timer_wake;
     info!(
         "NOTE4 firmware {} (OK wake {woke_by_ok}, timer wake {timer_wake})",
         env!("CARGO_PKG_VERSION")
@@ -798,7 +970,7 @@ async fn main(spawner: Spawner) -> ! {
         presenter: Presenter::new(RefreshPolicy::new(MAX_PARTIALS).with_partial_screens(true)),
         last_event: None,
         levels: [false; 3],
-        bundle: BUNDLE.take(),
+        bundle: buffers.bundle,
         bundle_len: 0,
         bundle_sel: None,
         pressable: None,
@@ -860,6 +1032,26 @@ async fn main(spawner: Spawner) -> ! {
         }};
     }
 
+    // Wait a moment. Yields to the network tasks, and drives the Wi-Fi start while it runs.
+    #[cfg(screen_server)]
+    macro_rules! net_tick {
+        () => {
+            if net_early && let NetState::Starting = net {
+                if let embassy_futures::select::Either::Second(r) = embassy_futures::select::select(
+                    Timer::after_millis(BUTTON_POLL_MS.into()),
+                    net_start.as_mut(),
+                )
+                .await
+                {
+                    net = NetState::from(r);
+                    net_up_ms = now_ms();
+                }
+            } else {
+                Timer::after_millis(BUTTON_POLL_MS.into()).await;
+            }
+        };
+    }
+
     // A timed wake only refreshes home: fetch, one full refresh, sleep again. A failed
     // fetch leaves the panel as it is and tries again later.
     if timer_wake && ui.crash.is_none() && cfg!(screen_server) {
@@ -905,6 +1097,12 @@ async fn main(spawner: Spawner) -> ! {
         queued = Some((HOME, None));
     }
 
+    // OK woke us and is still down: a short press or a question? The recorder decides.
+    #[cfg(screen_server)]
+    while woke_by_ok && sampler.levels()[2] && !voice::active() && now_ms() < WAKE_HOLD_MS {
+        net_tick!();
+    }
+
     // Buttons held at start (OK that woke us, Down that switched us on) count only after
     // they were released.
     let mut buttons = sampler.fresh_buttons(button_cfg);
@@ -912,7 +1110,12 @@ async fn main(spawner: Spawner) -> ! {
     if let Err(e) = epd.power_on() {
         error!("panel power: {e:?}");
     }
-    show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
+    // While a question is spoken the panel keeps the home screen from before the sleep.
+    #[cfg_attr(not(screen_server), allow(unused_mut, reason = "voice needs a server"))]
+    let mut undrawn = voice::active();
+    if !undrawn {
+        show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
+    }
 
     let mut session = Session::with_default(now_ms());
     let off = loop {
@@ -934,6 +1137,135 @@ async fn main(spawner: Spawner) -> ! {
             }
             show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
         }
+        // OK held: a question is being recorded, or was during the fetch above.
+        #[cfg(screen_server)]
+        if voice::active() {
+            // Presses from before the hold (made during a refresh or a fetch) are dropped:
+            // the answer replaces the screen they were meant for.
+            sampler.drain(&mut buttons);
+            while buttons.poll(now_ms()).is_some() {}
+            // Up or Down cancels. The panel stays as it is: the beeps and the blinking LED
+            // tell, and a cancelled question leaves no trace.
+            while voice::recording() {
+                net_tick!();
+                sampler.drain(&mut buttons);
+                while let Some(event) = buttons.poll(now_ms()) {
+                    if !matches!(event, Event::TalkStart | Event::TalkEnd | Event::Select) {
+                        voice::cancel();
+                    }
+                }
+                // Wi-Fi starts once per wake: do not let them talk to nobody.
+                if let NetState::Failed(_) = net {
+                    voice::cancel();
+                }
+            }
+            let result: Option<FetchResult> = match (voice::take(), &net) {
+                (None, _) => None,
+                (Some(Err(fault)), _) => {
+                    ui.error_detail.clear();
+                    Some(Err(label(fault.message())))
+                }
+                (Some(Ok(_)), NetState::Failed(why)) => {
+                    ui.error_detail = label("Sleep and wake the device to retry.");
+                    Some(Err(why.clone()))
+                }
+                (Some(Ok(rec)), _) if rec.frames().len() < zectrix_voice::MIN_FRAMES => None,
+                (Some(Ok(rec)), _) => {
+                    ui.error_detail.clear();
+                    if let NetState::Starting = net {
+                        let patience = Timer::after_millis(WIFI_PATIENCE_MS);
+                        net = match embassy_futures::select::select(net_start.as_mut(), patience)
+                            .await
+                        {
+                            embassy_futures::select::Either::First(r) => NetState::from(r),
+                            embassy_futures::select::Either::Second(()) => {
+                                ui.view = Some(View::Asking(Asking::Wifi));
+                                show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
+                                NetState::from(net_start.as_mut().await)
+                            }
+                        };
+                        net_up_ms = now_ms();
+                    }
+                    match &mut net {
+                        NetState::Up(n) => {
+                            // The answer goes to the bundle buffer; the screens drawn
+                            // meanwhile do not need it.
+                            let bundle = core::mem::take(&mut ui.bundle);
+                            let answer = {
+                                let ask = n.ask(rec.frames(), rec.slot(), upload_tx, bundle);
+                                // Say so once the server has everything: a refresh blocks
+                                // the network for ~0.8 s, which would delay the upload.
+                                let tell = async {
+                                    while zectrix_net::https::phase()
+                                        != zectrix_net::https::Phase::Head
+                                    {
+                                        Timer::after_millis(50).await;
+                                    }
+                                    ui.view = Some(View::Asking(Asking::Answer));
+                                    show(
+                                        &mut ui,
+                                        &mut epd,
+                                        frame,
+                                        shadow,
+                                        &status,
+                                        Update::NewScreen,
+                                    );
+                                    core::future::pending::<()>().await;
+                                };
+                                match embassy_futures::select::select(ask, tell).await {
+                                    embassy_futures::select::Either::First(r) => r,
+                                    embassy_futures::select::Either::Second(()) => unreachable!(),
+                                }
+                            };
+                            ui.bundle = bundle;
+                            ui.bundle_len = 0;
+                            ui.error_detail = n.detail.clone();
+                            match answer {
+                                Ok(f) => Some(Ok((f.len, f.next_refresh_s, f.screen))),
+                                Err(e) => match e.last_answer_after_ms {
+                                    None => Some(Err(e.why)),
+                                    // Never sent twice: it may have added an event.
+                                    Some(wait_ms) => {
+                                        ui.error = e.why.clone();
+                                        ui.view = Some(View::Asking(Asking::Lost));
+                                        show(
+                                            &mut ui,
+                                            &mut epd,
+                                            frame,
+                                            shadow,
+                                            &status,
+                                            Update::NewScreen,
+                                        );
+                                        Timer::after_millis(wait_ms).await;
+                                        let last = fetch_now!(VOICE);
+                                        if last.is_err() {
+                                            ui.error_detail = e.why;
+                                        }
+                                        Some(last)
+                                    }
+                                },
+                            }
+                        }
+                        NetState::Failed(why) => {
+                            ui.error_detail = label("Sleep and wake the device to retry.");
+                            Some(Err(why.clone()))
+                        }
+                        NetState::Starting => unreachable!("awaited above"),
+                    }
+                }
+            };
+            session.touch(now_ms());
+            if let Some(result) = result {
+                ui.loaded(VOICE, result);
+                // Presses while waiting are dropped.
+                buttons = sampler.fresh_buttons(button_cfg);
+                undrawn = true;
+            }
+            if core::mem::take(&mut undrawn) {
+                ui.net_lines = net_lines(&net, net_up_ms);
+                show(&mut ui, &mut epd, frame, shadow, &status, Update::NewScreen);
+            }
+        }
         sampler.drain(&mut buttons);
         ui.levels = sampler.levels();
         let t = now_ms();
@@ -944,6 +1276,11 @@ async fn main(spawner: Spawner) -> ! {
         while let Some(event) = buttons.poll(t) {
             session.touch(t);
             info!("button {event:?}");
+            // A hold the main loop saw too late to tell from a short press must not act on
+            // a row while the question is recorded.
+            if event == Event::Select && voice::active() {
+                continue;
+            }
             match ui.handle(event) {
                 Effect::None => {}
                 Effect::Redraw(update) => {
@@ -975,12 +1312,17 @@ async fn main(spawner: Spawner) -> ! {
                     break;
                 }
                 Effect::Lab => {
+                    // The lab uses OK held itself.
+                    if !voice::disarm() {
+                        continue;
+                    }
                     let ok = sampler.ok();
                     let mut lab_buttons = lab::Buttons::new(sampler.up(), sampler.down(), &ok);
                     lab::run(&mut epd, frame, shadow, &mut lab_buttons, &delay);
                     // The lab ends with a full refresh of its own screen, and read the
                     // pins itself.
                     ui.presenter.policy_mut().shadow_restored();
+                    voice::arm();
                     buttons = sampler.fresh_buttons(button_cfg);
                     session.touch(now_ms());
                     redraw = Some(Update::NewScreen);
@@ -1016,27 +1358,19 @@ async fn main(spawner: Spawner) -> ! {
             }
             show(&mut ui, &mut epd, frame, shadow, &status, update);
         }
-        if session.should_sleep(t) {
+        // OK held at the last moment wins over the sleep.
+        if session.should_sleep(t) && voice::disarm() {
             break false;
         }
-        // Yields to the network tasks, and drives the Wi-Fi start while it runs.
         #[cfg(screen_server)]
-        if net_early && let NetState::Starting = net {
-            if let embassy_futures::select::Either::Second(r) = embassy_futures::select::select(
-                Timer::after_millis(BUTTON_POLL_MS.into()),
-                net_start.as_mut(),
-            )
-            .await
-            {
-                net = NetState::from(r);
-                net_up_ms = now_ms();
-            }
-        } else {
-            Timer::after_millis(BUTTON_POLL_MS.into()).await;
-        }
+        net_tick!();
         #[cfg(not(screen_server))]
         Timer::after_millis(BUTTON_POLL_MS.into()).await;
     };
+
+    // From here on OK held does not record (and does not beep). If it is still held at the
+    // end, it wakes the device at once and records then.
+    voice::shut_down().await;
 
     // Last screen: home (fetched again if it is stale), else the sleep screen, with a
     // clean full refresh so the image stays sharp while asleep. Then wake on the

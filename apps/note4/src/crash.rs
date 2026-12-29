@@ -83,5 +83,6 @@ fn panic(info: &PanicInfo) -> ! {
         *core::ptr::addr_of_mut!(LOG_LEN) = w.len as u32;
         *core::ptr::addr_of_mut!(LOG_MAGIC) = MAGIC;
     }
+    power::audio_off_after_panic();
     power::halt_after_panic(PANIC_RETRY)
 }

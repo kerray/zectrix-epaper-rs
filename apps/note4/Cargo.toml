@@ -27,11 +27,14 @@ heapless.workspace = true
 ssd2683.workspace = true
 embedded-hal.workspace = true
 zectrix-screen.workspace = true
+zectrix-voice.workspace = true
+es8311.workspace = true
 zectrix-board = { workspace = true, features = ["hal"] }
 # Networking for server screens (used only when build.rs sets cfg(screen_server)).
 zectrix-net = { workspace = true, features = ["hal"] }
 esp-rtos.workspace = true
 esp-radio.workspace = true
+esp-radio-rtos-driver.workspace = true
 embassy-executor.workspace = true
 embassy-time.workspace = true
 embassy-futures.workspace = true

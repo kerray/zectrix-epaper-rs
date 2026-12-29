@@ -7,7 +7,8 @@
 use core::fmt::Write as _;
 
 use embassy_executor::Spawner;
-use embassy_time::{Duration, Instant, with_timeout};
+use embassy_futures::select::{Either, select};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::{AES, RSA, SHA, WIFI};
 use esp_hal::rng::Trng;
 use log::info;
@@ -16,7 +17,8 @@ use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard
 use static_cell::StaticCell;
 use zectrix_net::http::Method;
 use zectrix_net::{https, wifi};
-use zectrix_screen::view::Label;
+use zectrix_screen::{Layout, view::Label};
+use zectrix_voice::{Base64Pcm, Next, Stage, Watchdog, after_failure, status_message};
 
 // Set by build.rs from the environment or `.env`.
 const WIFI_SSID: &str = env!("WIFI_SSID");
@@ -35,6 +37,8 @@ const SCREEN_PORT: u16 = match u16::from_str_radix(env!("SCREEN_PORT"), 10) {
 /// `SCREEN_URL`'s path and query, then `?` or `&` before `screen=<id>`.
 const SCREEN_PATH: &str = env!("SCREEN_PATH");
 const SCREEN_SEP: &str = env!("SCREEN_SEP");
+/// Where spoken questions go, on the same host.
+const VOICE_PATH: &str = env!("VOICE_PATH");
 
 #[cfg(screen_custom_ca)]
 const SCREEN_CA_PEM: &core::ffi::CStr = match core::ffi::CStr::from_bytes_with_nul(
@@ -54,6 +58,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tries per fetch, as long as the request was not sent.
 const ATTEMPTS: u32 = 3;
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The server is silent while it works on an answer; the socket must outlast the
+/// watchdog's limit (`zectrix_voice::flow::ANSWER_MS`).
+const VOICE_QUIET: Duration = Duration::from_millis(zectrix_voice::flow::ANSWER_MS + 10_000);
 
 // The access point of the last wake, kept in RTC fast memory through deep sleep
 // (arbitrary after power-up: `HINT_MAGIC` tells a real one apart).
@@ -191,17 +198,8 @@ impl Net {
             known_ip: None, // set per attempt
         };
         let net_header = self.net_header.clone();
-        let mut battery: heapless::String<BATTERY_MAX> = heapless::String::new();
-        // Capacity: every header below. build.rs checks that they fit (keep in sync).
-        let mut headers: heapless::Vec<(&str, &str), 3> = heapless::Vec::new();
-        let _ = headers.push(("X-Net", net_header.as_str()));
-        if let Some(mv) = load_battery() {
-            let _ = write!(battery, "{mv}");
-            let _ = headers.push(("X-Battery-mV", battery.as_str()));
-        }
-        if !SCREEN_KEY.is_empty() {
-            let _ = headers.push(("Authorization", SCREEN_AUTH));
-        }
+        let mut battery = heapless::String::new();
+        let headers = headers(&net_header, &mut battery);
         let t = Instant::now();
         let rx0 = zectrix_net::counting::rx_frames();
         self.detail.clear();
@@ -273,6 +271,129 @@ impl Net {
     }
 }
 
+/// Why a question got no answer.
+pub struct AskError {
+    pub why: Label,
+    /// The server may have acted on the question: fetch the last answer after this many
+    /// milliseconds to see how it ended.
+    pub last_answer_after_ms: Option<u64>,
+}
+
+impl Net {
+    /// Send a recorded question (one `slot` of the stereo `frames`) and wait for the
+    /// answer's screen in `body`. `tx` is the TCP send buffer.
+    ///
+    /// Tried again only while nothing of the request was sent; see
+    /// [`zectrix_voice::after_failure`].
+    pub async fn ask(
+        &mut self,
+        frames: &[u32],
+        slot: usize,
+        tx: &mut [u8],
+        body: &mut [u8],
+    ) -> Result<Fetched, AskError> {
+        let net_header = self.net_header.clone();
+        let mut battery = heapless::String::new();
+        let mut headers = headers(&net_header, &mut battery);
+        let _ = headers.push(("Content-Type", "text/plain"));
+        let t = Instant::now();
+        let rx0 = zectrix_net::counting::rx_frames();
+        let mut attempt = 1;
+        let resp = loop {
+            let ep = https::Endpoint {
+                host: SCREEN_HOST,
+                port: SCREEN_PORT,
+                path: VOICE_PATH,
+                ca_pem: SCREEN_CA_PEM,
+                known_ip: self.server_ip,
+            };
+            let mut question = Base64Pcm::new(frames, slot);
+            let upload = https::Upload {
+                body: &mut question,
+                tx: &mut *tx,
+                quiet: VOICE_QUIET,
+            };
+            let overdue = async {
+                let mut watchdog = Watchdog::new(t_ms());
+                while !watchdog.expired(Stage::from(https::phase()), t_ms()) {
+                    Timer::after_millis(200).await;
+                }
+            };
+            let send = https::send_body(
+                Method::Post,
+                self.stack,
+                self.tls.reference(),
+                ep,
+                &headers,
+                upload,
+                &mut *body,
+            );
+            let (why, timed_out) = match select(send, overdue).await {
+                Either::First(Ok(resp)) => break resp,
+                Either::First(Err(e)) => (reason(format_args!("voice: {e:?}")), false),
+                Either::Second(()) => (reason(format_args!("voice: timeout")), true),
+            };
+            self.diagnose(t, rx0);
+            let last_answer_after_ms = match after_failure(https::phase(), attempt, timed_out) {
+                Next::Retry => {
+                    attempt += 1;
+                    self.server_ip = None;
+                    log::warn!("{why}; attempt {attempt}");
+                    if wifi::reconnect(self.stack, self.controller, RECONNECT_TIMEOUT).await {
+                        continue;
+                    }
+                    None
+                }
+                Next::GiveUp => None,
+                Next::LastAnswer { wait_ms } => Some(wait_ms),
+            };
+            return Err(AskError {
+                why,
+                last_answer_after_ms,
+            });
+        };
+        self.detail.clear();
+        self.server_ip = Some(resp.ip);
+        info!(
+            "voice: {} frames, {} B in {} ms",
+            frames.len(),
+            resp.body_len,
+            t.elapsed().as_millis()
+        );
+        self.last_fetch.clear();
+        let _ = write!(
+            self.last_fetch,
+            "voice tcp {} tls {} all {} ms",
+            resp.connect_ms, resp.tls_ms, resp.total_ms
+        );
+        let status = resp.head.status;
+        if status != 200 {
+            if status == 503 {
+                let _ = self.detail.push_str("See Last answer before asking again.");
+            }
+            return Err(AskError {
+                why: match status_message(status) {
+                    Some(m) => reason(format_args!("{m}")),
+                    None => reason(format_args!("server: HTTP {status}")),
+                },
+                last_answer_after_ms: None,
+            });
+        }
+        // The question was answered; if the screen arrived damaged, get it again.
+        if let Err(e) = Layout::parse(&body[..resp.body_len]) {
+            return Err(AskError {
+                why: reason(format_args!("bad screen: {e:?}")),
+                last_answer_after_ms: Some(0),
+            });
+        }
+        Ok(Fetched {
+            len: resp.body_len,
+            next_refresh_s: resp.head.next_refresh_s,
+            screen: resp.head.screen,
+        })
+    }
+}
+
 impl Net {
     /// Fill `detail` after a failure: the phase the fetch reached, response bytes, radio
     /// frames received during it, and whether the station is still associated.
@@ -297,6 +418,28 @@ impl Net {
         );
         log::warn!("fetch failed: {}", self.detail);
     }
+}
+
+fn t_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+/// The headers of every request. Capacity: these three and `Content-Type`. build.rs checks
+/// that they fit the request buffer (keep in sync).
+fn headers<'a>(
+    net: &'a str,
+    battery: &'a mut heapless::String<BATTERY_MAX>,
+) -> heapless::Vec<(&'static str, &'a str), 4> {
+    let mut h = heapless::Vec::new();
+    let _ = h.push(("X-Net", net));
+    if let Some(mv) = load_battery() {
+        let _ = write!(battery, "{mv}");
+        let _ = h.push(("X-Battery-mV", battery.as_str()));
+    }
+    if !SCREEN_KEY.is_empty() {
+        let _ = h.push(("Authorization", SCREEN_AUTH));
+    }
+    h
 }
 
 /// Join Wi-Fi and set up TLS. Wi-Fi can be started once per boot, so a failure is final

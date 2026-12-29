@@ -30,6 +30,10 @@ const BATTERY_MAX: usize = 10;
 ///   Without it the firmware builds without networking and server screens say so.
 /// - `WIFI_SSID`, `WIFI_PASSWORD`: required when `SCREEN_URL` is set.
 /// - `SCREEN_KEY`: optional bearer token.
+/// - `VOICE_URL`: optional, where spoken questions go (docs/INTERACTIVE.md,
+///   "Push-to-talk"). Must be on the host and port of `SCREEN_URL`. Default: `SCREEN_URL`
+///   with its last path segment replaced by `voice`, so `https://host/a/screen?device=note4`
+///   gives `https://host/a/voice?device=note4`.
 /// - `SCREEN_CA_PEM`: optional path to a PEM trust anchor (default ISRG Root X1).
 ///
 /// Sets `cfg(screen_server)` when configured.
@@ -60,6 +64,30 @@ fn config() {
         headers.insert(0, ("Authorization", auth.as_str()));
     }
     url.check_request_fits(&id, &headers, "SCREEN_URL and SCREEN_KEY");
+
+    let voice = match src.get("VOICE_URL") {
+        Some(v) => {
+            let v = Url::parse("VOICE_URL", &v, src.origin());
+            assert!(
+                (&v.host, v.port) == (&url.host, url.port),
+                "VOICE_URL must be on the same host and port as SCREEN_URL."
+            );
+            v
+        }
+        None => Url {
+            host: url.host.clone(),
+            port: url.port,
+            path: zectrix_net::http::sibling_path::<2048>(&url.path, "voice")
+                .expect("SCREEN_URL path too long")
+                .to_string(),
+        },
+    };
+    // The same headers without ETag, plus the body's type and length.
+    headers.retain(|(name, _)| !matches!(*name, "If-None-Match" | "Content-Length"));
+    headers.push(("Content-Type", "text/plain"));
+    headers.push(("Content-Length", "99999999"));
+    voice.check_request_fits("", &headers, "VOICE_URL and SCREEN_KEY");
+    println!("cargo:rustc-env=VOICE_PATH={}", voice.path);
 
     url.emit("SCREEN");
     println!("cargo:rustc-env=SCREEN_SEP={sep}");

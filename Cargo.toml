@@ -58,6 +58,8 @@ mbedtls-rs = { version = "0.3.0", features = ["esp32s3", "embassy-time", "log"] 
 embassy-net-driver = "0.2.0"
 # The version mbedtls-rs and embassy-net implement for their streams.
 embedded-io-async = "0.7"
+# Threads on the esp-rtos scheduler (the version esp-rtos implements).
+esp-radio-rtos-driver = "0.4.2"
 # Only for the feature: without it embassy-net asks just the first DNS server of the lease.
 smoltcp = { version = "0.13", default-features = false, features = ["dns-max-server-count-3"] }
 tinyrlibc = { version = "0.5", default-features = false, features = ["memchr"] }

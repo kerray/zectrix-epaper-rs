@@ -2236,11 +2236,13 @@ dependencies = [
  "embassy-time",
  "embedded-graphics",
  "embedded-hal 1.0.0",
+ "es8311",
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-println",
  "esp-radio",
+ "esp-radio-rtos-driver",
  "esp-rtos",
  "heapless 0.9.3",
  "log",
@@ -2251,6 +2253,7 @@ dependencies = [
  "zectrix-board",
  "zectrix-net",
  "zectrix-screen",
+ "zectrix-voice",
 ]
 
 [[package]]
