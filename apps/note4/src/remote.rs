@@ -88,6 +88,36 @@ fn store_hint(hint: Option<wifi::Hint>) {
     }
 }
 
+// The last battery reading, kept the same way. It is sent with later fetches because the
+// ADC must not be touched before or during the Wi-Fi start (docs/ROADMAP.md).
+const BATTERY_MAGIC: u32 = 0x4e34_4231; // "N4B1"; bump when the layout or meaning changes
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut S_BATTERY_MAGIC: u32 = 0;
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut S_BATTERY_MV: u32 = 0;
+
+/// Digits of `X-Battery-mV` (a `u32`); build.rs sizes the request for it (keep in sync).
+const BATTERY_MAX: usize = 10;
+
+/// The last battery reading, usually the previous wake's; `None` after power-up.
+fn load_battery() -> Option<u32> {
+    // SAFETY: single core; only the main task calls load_battery and store_battery.
+    let (magic, mv) = unsafe { (S_BATTERY_MAGIC, S_BATTERY_MV) };
+    if magic != BATTERY_MAGIC {
+        return None;
+    }
+    zectrix_board::battery::validate(mv)
+}
+
+/// Keep a battery reading for the next fetches (`None`: the ADC gave no plausible value).
+pub fn store_battery(mv: Option<u32>) {
+    // SAFETY: as in load_battery.
+    unsafe {
+        S_BATTERY_MV = mv.unwrap_or(0);
+        S_BATTERY_MAGIC = BATTERY_MAGIC;
+    }
+}
+
 static TRNG: StaticCell<Trng> = StaticCell::new();
 static ACCEL: StaticCell<EspAccel<'static>> = StaticCell::new();
 static QUEUE: StaticCell<EspAccelQueue<'static, 'static>> = StaticCell::new();
@@ -161,15 +191,17 @@ impl Net {
             known_ip: None, // set per attempt
         };
         let net_header = self.net_header.clone();
-        let all = [
-            ("X-Net", net_header.as_str()),
-            ("Authorization", SCREEN_AUTH),
-        ];
-        let headers: &[(&str, &str)] = if SCREEN_KEY.is_empty() {
-            &all[..1]
-        } else {
-            &all
-        };
+        let mut battery: heapless::String<BATTERY_MAX> = heapless::String::new();
+        // Capacity: every header below. build.rs checks that they fit (keep in sync).
+        let mut headers: heapless::Vec<(&str, &str), 3> = heapless::Vec::new();
+        let _ = headers.push(("X-Net", net_header.as_str()));
+        if let Some(mv) = load_battery() {
+            let _ = write!(battery, "{mv}");
+            let _ = headers.push(("X-Battery-mV", battery.as_str()));
+        }
+        if !SCREEN_KEY.is_empty() {
+            let _ = headers.push(("Authorization", SCREEN_AUTH));
+        }
         let t = Instant::now();
         let rx0 = zectrix_net::counting::rx_frames();
         self.detail.clear();
@@ -186,7 +218,7 @@ impl Net {
                     self.stack,
                     self.tls.reference(),
                     ep,
-                    headers,
+                    &headers,
                     &mut *body,
                 ),
             )

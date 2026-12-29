@@ -87,7 +87,8 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
   `bootloader_random_enable`, it shares the RF/ADC path and the radio hears nothing. The
   running radio is itself an entropy source for `Trng`.
 - Read the battery ADC **after** the network work: an ADC read just before Wi-Fi left the
-  station associated but without a DHCP lease.
+  station associated but without a DHCP lease. Both apps therefore keep the reading in RTC
+  memory and send it as `X-Battery-mV` on the next wake.
 - TX power 20 dBm (`set_max_tx_power(80)`); 15 dBm gave `AuthenticationExpired` at -79 dBm.
 - The first scan right after the radio starts can come back empty; wait ~2 s.
 - Typical run: associate ~1-3 s, DHCP ~0.1 s.

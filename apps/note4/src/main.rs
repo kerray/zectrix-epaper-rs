@@ -635,7 +635,15 @@ enum BatteryAdc {
 }
 
 impl BatteryAdc {
+    /// Read the battery and keep the result for the `X-Battery-mV` of later fetches.
     fn read_mv(&mut self) -> Option<u32> {
+        let mv = self.sample();
+        #[cfg(screen_server)]
+        remote::store_battery(mv);
+        mv
+    }
+
+    fn sample(&mut self) -> Option<u32> {
         if let BatteryAdc::Idle(..) = self
             && let BatteryAdc::Idle(adc, pin) = core::mem::replace(self, BatteryAdc::Taken)
         {
@@ -859,6 +867,10 @@ async fn main(spawner: Spawner) -> ! {
             let result = fetch_now!(HOME);
             ui.home_loaded(result)
         };
+        // No more networking follows, so the battery can be read (for the next wake's
+        // X-Battery-mV).
+        let battery_mv = battery.read_mv();
+        info!("battery {battery_mv:?} mV");
         let sleep_s = if ok {
             if let Err(e) = epd.power_on() {
                 error!("panel power: {e:?}");

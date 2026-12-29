@@ -16,6 +16,10 @@ fn main() {
 /// Longest screen id the firmware appends to `SCREEN_URL` (keep in sync with
 /// `src/remote.rs`, `SCREEN_ID_MAX`), plus ETag and key headers, must fit the request buffer.
 const SCREEN_ID_MAX: usize = 24;
+/// Longest values of the other headers `src/remote.rs` sends (keep in sync): `X-Net` (a
+/// `Label`, `heapless::String<48>`) and `X-Battery-mV` (`BATTERY_MAX`).
+const NET_MAX: usize = 48;
+const BATTERY_MAX: usize = 10;
 
 /// Optional compile-time configuration for server screens. Where values come from (the
 /// environment, `$ZECTRIX_ENV` or the nearest `.env`) is described in
@@ -45,7 +49,13 @@ fn config() {
     let auth = format!("Bearer {key}");
     let id = format!("{sep}screen={}&row=99", "x".repeat(SCREEN_ID_MAX));
     let etag = "x".repeat(zectrix_net::http::ETAG_MAX);
-    let mut headers = vec![("If-None-Match", etag.as_str()), ("Content-Length", "0")];
+    let (net, battery) = ("x".repeat(NET_MAX), "x".repeat(BATTERY_MAX));
+    let mut headers = vec![
+        ("X-Net", net.as_str()),
+        ("X-Battery-mV", battery.as_str()),
+        ("If-None-Match", etag.as_str()),
+        ("Content-Length", "0"),
+    ];
     if !key.is_empty() {
         headers.insert(0, ("Authorization", auth.as_str()));
     }

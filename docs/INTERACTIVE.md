@@ -176,6 +176,10 @@ leftmost pixel, top line first, `w/8` bytes per line.
   join went, e.g. `join 812 ip 640 ch6 -46dBm hint` (association and DHCP time in ms,
   channel, signal, and `hint` when the join went straight to the access point of the
   last wake). Servers may log it; it never changes the answer.
+- **Battery (implemented):** `X-Battery-mV: 3912`, as in [FRAME_PROTOCOL.md](FRAME_PROTOCOL.md):
+  the last reading in millivolts, normally from the end of the previous wake, because the
+  ADC must not be read before Wi-Fi is up. Absent after power-on or without a plausible
+  reading. A server can draw it on the home screen.
 - **Retries (implemented):** a fetch is tried up to three times, rejoining Wi-Fi when it
   dropped, but only while the request had not been sent (DNS, connect or TLS failed).
   DNS asks every server of the DHCP lease, and after 3 s without an answer the address
