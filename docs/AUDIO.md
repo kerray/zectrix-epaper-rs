@@ -3,7 +3,8 @@
 Both devices have the same audio parts on the V1.0 main board: an Everest **ES8311** mono
 codec, an analog microphone on MIC1P/N (the small pinhole on the front of the case) and a
 speaker amplifier (8-pin, pinout matches an NS4150B). This page covers the driver
-(`crates/es8311`), the board helpers (`zectrix_board::audio`, `power::AudioPower`) and the
+(`crates/es8311`), the board helpers (`zectrix_board::audio`, `audio_hal` with the I2S bus
+and its DMA rings, `power::AudioPower`; `apps/note4` uses the same ones) and the
 loopback test app (`apps/audio`, voice milestone V1 in [ROADMAP.md](ROADMAP.md)).
 
 Status: built and host-tested; **not yet run on hardware**.

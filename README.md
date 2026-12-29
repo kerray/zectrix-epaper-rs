@@ -28,8 +28,9 @@ crates/es8311         ES8311 audio codec driver over embedded-hal I2C (host-test
 crates/zectrix-board  pin map, battery maths, beeps (host-tested); `hal` feature: power latch, audio power, ADC, deep sleep
 crates/zectrix-net    Wi-Fi station, HTTPS GET (mbedtls-rs), HTTP/1.x head + URL parser, dotenv reader (host-tested)
 crates/zectrix-screen NOTE4 interactive screens: menus, drawing, partial-refresh presenter, bundle/patch parser, refresh policy, buttons, session (host-tested)
+crates/zectrix-voice  push-to-talk logic: recording, base64 upload body, time limits, what follows a failure (host-tested)
 apps/note4c           NOTE4C frame client
-apps/note4            NOTE4 on-device menu with partial refresh
+apps/note4            NOTE4 on-device menu with partial refresh, server screens, push-to-talk
 apps/audio            mic → PSRAM → speaker loopback (both devices, panel untouched)
 partitions/           factory 16 MB partition tables of the NOTE4C and the NOTE4 devkit
 docs/                 hardware, flashing, frame protocol, roadmap, research notes

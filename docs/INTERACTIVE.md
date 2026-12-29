@@ -95,7 +95,7 @@ screen but too slow for every Up/Down press. So:
 | --- | --- |
 | Up / Down short | move the selection (wraps) |
 | OK short | act on the selected item |
-| OK held (> 0.4 s) | push-to-talk (planned voice assistant, see [ROADMAP.md](ROADMAP.md)) |
+| OK held (> 0.4 s) | push-to-talk, see "Push-to-talk" below |
 | Up held (> 1 s) | back to the screen list |
 | Down held 3 s | off (the vendor convention) |
 
@@ -131,6 +131,62 @@ screen but too slow for every Up/Down press. So:
   refresh of the "Last answer" area (summary + QR). The QR code is rendered on the server.
 - The NOTE4C keeps voice audio-only. At most, it shows a small marker on its next scheduled
   refresh.
+
+## Push-to-talk
+
+Built, host-tested where possible, **not yet run on hardware** (2026-12-29). Hold OK on any
+screen, or hold the OK press that wakes the device; speak after the beep; release. The answer
+arrives as a screen.
+
+| What happens | Beep | LED | Panel |
+| --- | --- | --- | --- |
+| OK held 0.4 s: audio on, recording | one high note, ~0.6 s after the press; speak after it | blinks (it is steady while the device is awake) | unchanged |
+| OK released, or 30 s passed: upload starts at once | two low notes | steady | unchanged |
+| The server has the whole question | – | steady | "Question sent. Waiting for the answer" |
+| Answer | – | steady | the answer's screen; OK goes to the menu, OK held asks again |
+| Released before 0.5 s of speech, or Up/Down pressed while recording | two low notes | steady | unchanged; nothing is sent |
+| Recording failed | long buzz (none if the codec does not answer) | steady | the reason |
+
+- **The recorder is its own thread** (`apps/note4/src/voice.rs`), above the main task and
+  below the Wi-Fi driver. A panel refresh blocks the main task for ~0.8 s and TLS for long
+  stretches, but the audio DMA rings hold only 128 ms. The thread also watches OK itself, so
+  a hold is noticed during a refresh or a fetch. A tap still acts through the main loop.
+- **No beep means not listening.** That is the case while a question is being sent or
+  answered, in the refresh lab, and while the device goes to sleep or refreshes home on a
+  timer. If OK is still held when it falls asleep, it wakes at once and records then.
+- **If the audio stream ever stops** after the beep (a DMA ring ran over), the recording ends
+  with the long buzz and a message. A question with a hole in it is never sent.
+- **Wake with OK held:** recording and the Wi-Fi join run side by side. The panel is not
+  touched before the answer or, if Wi-Fi needs more than 3 s after the release, a "Waiting
+  for Wi-Fi" screen. If Wi-Fi fails while they speak, the recording ends at once.
+- **"Question sent" is drawn only after the server acknowledged the upload**, because a
+  refresh stops the network for ~0.8 s.
+- Codec, amplifier and rail are on only from the hold to the end of the last beep. Every way
+  into deep sleep waits for them to be off; the panic handler cuts them.
+
+### Voice request
+
+`POST <base>/voice?device=note4`, where the path is `SCREEN_URL` with its last segment
+replaced by `voice` (or set `VOICE_URL`, on the same host and port). Headers as for a screen
+(`Authorization`, `X-Net`, `X-Battery-mV`) plus `Content-Type: text/plain` and
+`Content-Length`.
+
+- **Body:** standard base64 with padding, in one line, of mono PCM16 LE at 16 kHz without a
+  WAV header; at most 30 s = 1,280,000 characters. It is encoded while it is sent.
+- **Answer:** `200` with a screen bundle. It needs no rows and no `X-Screen`. Any other status
+  is an error; the device shows a short text for 400, 401, 404, 413, 415, 429 and 503.
+- **Limits:** 30 s to connect, 90 s for the upload, then 90 s for the answer.
+- **Never sent twice.** It is tried again (three times in all) only while nothing of the
+  request has left. After a lost connection or a timeout the device says so and fetches
+  `screen=answer`, which should show how the last question ended. After a lost connection it
+  first waits 15 s, because the server may still be working.
+
+### Memory
+
+- **PSRAM** (not part of the heap): the recording 1,920,000 B (30 s of stereo frames), the
+  TCP send buffer for the upload 32 KB, the screen bundle 40 KB.
+- **Internal RAM:** the DMA rings 16 KB and the recorder's 8 KB stack, paid for by moving the
+  bundle buffer to PSRAM. The heap grew from 176 to 188 KB for that stack.
 
 ## Protocol (draft v2)
 
@@ -313,4 +369,5 @@ whole rows.
   and joins it directly after deep sleep (no 2 s settle, no scans), with a 4 s fallback
   to the full scan. Measure the gain from `X-Net` before tuning further (TLS session
   resumption and server render time are the next candidates).
-- **I5, last answer:** after the voice track, the answer record and the QR screen.
+- **I5, voice and last answer:** push-to-talk (see "Push-to-talk") is built and waits for
+  its first hardware run; the last answer is a server screen (`screen=answer`).
