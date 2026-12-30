@@ -2260,6 +2260,8 @@ version = "0.1.0"
 dependencies = [
  "critical-section",
  "embassy-executor",
+ "embassy-futures",
+ "embassy-net",
  "embassy-time",
  "embedded-graphics",
  "esp-alloc",
@@ -2276,6 +2278,8 @@ dependencies = [
  "tinyrlibc",
  "zectrix-board",
  "zectrix-net",
+ "zectrix-screen",
+ "zectrix-voice",
 ]
 
 [[package]]

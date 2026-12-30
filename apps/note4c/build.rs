@@ -28,6 +28,13 @@ const DISPLAY_MAX: usize = 40;
 /// - `FRAME_CA_PEM`: optional path to a PEM trust anchor; relative paths are resolved against
 ///   the dotenv file's directory. Default: ISRG Root X1 (Let's Encrypt).
 ///
+/// - `VOICE_URL`: optional, `https://host[:port]/path?query` for spoken questions
+///   (docs/VOICE_ONLY.md); its query must have `reply=audio`. Without it the firmware builds
+///   without voice. One without `reply=audio` is `apps/note4`'s and is ignored with a warning.
+/// - `VOICE_KEY`: optional bearer token for it. `FRAME_KEY` is never sent there. The trust anchor is `FRAME_CA_PEM`.
+///
+/// Sets `cfg(voice_server)` with a `VOICE_URL`.
+///
 /// The URL and key together must leave room in the request buffer
 /// (`zectrix_net::http::REQUEST_MAX`) for the headers the firmware adds.
 fn config() {
@@ -71,6 +78,44 @@ fn config() {
     url.emit("FRAME");
     println!("cargo:rustc-env=FRAME_KEY={key}");
     build_config::ca_pem(&src, "FRAME_CA_PEM", "FRAME_CA_FILE", "frame_custom_ca");
+    voice(&src);
+}
+
+fn voice(src: &Source) {
+    println!("cargo::rustc-check-cfg=cfg(voice_server)");
+    let key = src.get("VOICE_KEY").unwrap_or_default();
+    let Some(url) = src.get("VOICE_URL") else {
+        return;
+    };
+    let url = Url::parse("VOICE_URL", &url, src.origin());
+    if !http::has_param(&url.path, "reply=audio") {
+        build_config::warn(
+            "VOICE_URL has no reply=audio, so it is for apps/note4: building without voice",
+        );
+        return;
+    }
+    if key.is_empty() {
+        build_config::warn(
+            "VOICE_KEY is not set: questions are sent without a key (FRAME_KEY is not used for them)",
+        );
+    }
+    // The headers of src/voice.rs, at their longest (keep in sync).
+    let auth = format!("Bearer {key}");
+    let filler = |n: usize| "x".repeat(n);
+    let (net, battery) = (filler(zectrix_net::report::NET_MAX), filler(BATTERY_MAX));
+    let mut headers = vec![
+        ("X-Net", net.as_str()),
+        ("X-Battery-mV", battery.as_str()),
+        ("Content-Type", "text/plain"),
+        ("Content-Length", "99999999"),
+    ];
+    if !key.is_empty() {
+        headers.push(("Authorization", auth.as_str()));
+    }
+    url.check_request_fits("", &headers, "VOICE_URL and VOICE_KEY");
+    url.emit("VOICE");
+    println!("cargo:rustc-env=VOICE_KEY={key}");
+    println!("cargo:rustc-cfg=voice_server");
 }
 
 // The linker helpers below (check_xtensa_linker_available, xtensa_linker,
