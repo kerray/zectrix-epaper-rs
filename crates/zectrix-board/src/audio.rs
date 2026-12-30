@@ -241,9 +241,9 @@ pub mod beeps {
         ERROR[1],
         ERROR[2],
     ];
-    /// It was done, but there is nothing to hear about it: two short notes and a higher,
-    /// longer one.
-    pub const DONE: &[Tone] = &[
+    /// The server handled the question but could not make speech: two short notes and a
+    /// higher, longer one.
+    pub const NO_SPEECH: &[Tone] = &[
         Tone::new(880, 60, A),
         Tone::pause(50),
         Tone::new(880, 60, A),
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn long_signals_fit_the_queue() {
         // A wait tick may still be queued in front.
-        for tones in [beeps::UNKNOWN, beeps::DONE] {
+        for tones in [beeps::UNKNOWN, beeps::NO_SPEECH] {
             let mut out = Playout::new();
             out.queue(beeps::WAIT);
             out.queue(tones);
