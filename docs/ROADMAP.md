@@ -92,6 +92,8 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
 - TX power 20 dBm (`set_max_tx_power(80)`); 15 dBm gave `AuthenticationExpired` at -79 dBm.
 - The first scan right after the radio starts can come back empty; wait ~2 s. The join
   itself need not wait: the driver searches the channels, and a failed try is repeated.
+- Keep a planned wake-up in RTC timer **ticks**, not in microseconds since power-up: esp-hal
+  measures the RC oscillator anew at every start, so the total jumps by hours after weeks.
 - Leave the access point (`wifi::leave`) before deep sleep, or it keeps the old association.
 - esp-radio's event queue holds 2 events by default and drops new ones when full; give every
   wait for the driver a timeout.
@@ -132,7 +134,10 @@ engine such as Windmill or Node-RED, a Home Assistant add-on.
 - [x] **Question by voice, answer on the panel (NOTE4):** hold OK, speak, release; one HTTPS
   POST with the recording, the answer is a screen ([INTERACTIVE.md](INTERACTIVE.md),
   "Push-to-talk"). It needs no WSS relay and no playback. Built (`crates/zectrix-voice`,
-  `apps/note4/src/voice.rs`); runs on the NOTE4 (2026-12-29).
+  feature `hal`); runs on the NOTE4 (2026-12-29).
+- [ ] **Question by voice, answer from the speaker (NOTE4C):** the same request with
+  `reply=audio`, the answer is raw PCM ([VOICE_ONLY.md](VOICE_ONLY.md)). Built; to be tried on
+  hardware.
 - [ ] **V2, relay transport:** a WSS client on the device and a relay that echoes the audio
   back. Tests the transport, device keys and latency.
 - [ ] **V3, fast mode:** the relay connects to a realtime speech model and runs its tool calls.

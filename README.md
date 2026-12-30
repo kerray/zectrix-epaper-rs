@@ -4,7 +4,7 @@ Rust `no_std` firmware and drivers for two ZECTRIX e-paper devkits built on the 
 
 | App | Device | Panel | What it does |
 | --- | --- | --- | --- |
-| [`apps/note4c`](apps/note4c) | NOTE4C Devkit | 4.2" 400×300, black/white/yellow/red | **frame client**: wakes, fetches a server-rendered frame over HTTPS, shows it, deep-sleeps until the server's `X-Next-Refresh` |
+| [`apps/note4c`](apps/note4c) | NOTE4C Devkit | 4.2" 400×300, black/white/yellow/red | **frame client**: wakes, fetches a server-rendered frame over HTTPS, shows it, deep-sleeps until the server's `X-Next-Refresh`. Optional: [questions by voice](docs/VOICE_ONLY.md), answered from the speaker (not yet tried on a device) |
 | [`apps/note4`](apps/note4) | NOTE4 Developer Kit | 4.2" 400×300, black/white | **interactive screens** with partial refresh (~0.8 s per change): on-device menu, server-rendered screens with rows to press, a home screen refreshed on a timer, and [push-to-talk](#push-to-talk-note4); deep sleep after 60 s, wake on OK |
 | [`apps/audio`](apps/audio) | either | not used | **audio loopback** (voice V1): hold OK to record from the mic, release to hear it back; beeps; see [AUDIO.md](docs/AUDIO.md) |
 
@@ -27,7 +27,7 @@ crates/es8311         ES8311 audio codec driver over embedded-hal I2C (host-test
 crates/zectrix-board  pin map, battery maths, beeps (host-tested); `hal` feature: power latch, audio power, ADC, deep sleep
 crates/zectrix-net    Wi-Fi station, HTTPS GET (mbedtls-rs), HTTP/1.x head + URL parser, dotenv reader (host-tested)
 crates/zectrix-screen NOTE4 interactive screens: menus, drawing, partial-refresh presenter, bundle/patch parser, refresh policy, buttons, session (host-tested)
-crates/zectrix-voice  push-to-talk logic: recording, base64 upload body, time limits, what follows a failure (host-tested)
+crates/zectrix-voice  push-to-talk logic: recording, base64 upload body, time limits, what follows a failure, playing a spoken answer (host-tested); `hal` feature: the audio thread and the upload
 apps/note4c           NOTE4C frame client
 apps/note4            NOTE4 on-device menu with partial refresh, server screens, push-to-talk
 apps/audio            mic → PSRAM → speaker loopback (both devices, panel untouched)
@@ -97,6 +97,8 @@ SSID over 32 bytes, a password outside 8–64 bytes, or a URL and key too long f
 | `FRAME_URL` | NOTE4C | `https://host[:port]/path?query` of your frame server |
 | `FRAME_KEY` | no | sent as `Authorization: Bearer …`; omitted when empty (old name `NOTE4_FRAME_KEY` still accepted) |
 | `FRAME_CA_PEM` | no | PEM file with the trust anchor for the server; relative to the `.env` file. Default: ISRG Root X1 (Let's Encrypt) |
+| `VOICE_URL` | no | NOTE4C: where spoken questions go; must have `reply=audio` in its query ([VOICE_ONLY.md](docs/VOICE_ONLY.md)). Without it: no voice |
+| `VOICE_KEY` | no | NOTE4C: bearer token for `VOICE_URL`. `FRAME_KEY` is not sent there. The trust anchor is `FRAME_CA_PEM` |
 | `ZECTRIX_ENV` | no | path of the dotenv file (useful when this repo is a submodule); a relative path is relative to the app's directory |
 
 `apps/note4c` needs the Wi-Fi settings and `FRAME_URL`. `apps/note4` also builds without any
@@ -106,7 +108,7 @@ of them, as an offline menu; for server screens and push-to-talk set the Wi-Fi s
 | --- | --- | --- |
 | `SCREEN_URL` | yes | `https://host[:port]/path?query` of your screen server; the firmware appends `screen=<id>` |
 | `SCREEN_KEY` | no | sent as `Authorization: Bearer …` |
-| `VOICE_URL` | no | where questions go, on the same host and port. Default: `SCREEN_URL` with its last path segment replaced by `voice` |
+| `VOICE_URL` | no | where questions go, on the same host and port. Default: `SCREEN_URL` with its last path segment replaced by `voice`. One with `reply=audio` is the NOTE4C's and is ignored |
 | `SCREEN_CA_PEM` | no | like `FRAME_CA_PEM` |
 
 Dotenv syntax: `KEY=value` or `export KEY=value`; `#` comment lines; one pair of matching
@@ -142,6 +144,7 @@ a git submodule, e.g. at `upstream/`:
 - [docs/FRAME_PROTOCOL.md](docs/FRAME_PROTOCOL.md): what the frame server must answer
 - [docs/ROADMAP.md](docs/ROADMAP.md): goals, architecture, milestones, open questions
 - [docs/INTERACTIVE.md](docs/INTERACTIVE.md): NOTE4 screens, buttons, push-to-talk and their server protocol
+- [docs/VOICE_ONLY.md](docs/VOICE_ONLY.md): NOTE4C questions by voice, answered from the speaker
 - [docs/RUST_RESEARCH.md](docs/RUST_RESEARCH.md): Rust stack choice (esp-hal 1.2 no_std vs esp-idf std), versions
 - [docs/EMINI_HOME_ANALYSIS.md](docs/EMINI_HOME_ANALYSIS.md): what fiedoruk/emini-home (C, NOTE4C) does and what we reuse
 - [docs/vendor/RESEARCH_NOTES.md](docs/vendor/RESEARCH_NOTES.md): full vendor research with sources.

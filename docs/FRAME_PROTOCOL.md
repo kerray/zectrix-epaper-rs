@@ -7,7 +7,8 @@ Windmill or Node-RED, a Home Assistant add-on, a static file behind nginx.
 
 ## Request
 
-On every wake (timer, OK button, power-on), the device sends one request to the configured
+On every wake (timer, OK button, power-on; not when OK is held for a
+[question](VOICE_ONLY.md)), the device sends one request to the configured
 `FRAME_URL`:
 
 ```

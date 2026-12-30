@@ -129,8 +129,7 @@ screen but too slow for every Up/Down press. So:
   short answer, and any links.
 - If the record has a link, the backend tells the device. The NOTE4 then does one partial
   refresh of the "Last answer" area (summary + QR). The QR code is rendered on the server.
-- The NOTE4C keeps voice audio-only. At most, it shows a small marker on its next scheduled
-  refresh.
+- The NOTE4C keeps voice audio-only ([VOICE_ONLY.md](VOICE_ONLY.md)).
 
 ## Push-to-talk
 
@@ -147,7 +146,7 @@ arrives as a screen.
 | Released before 0.5 s of speech, or Up/Down pressed while recording | two low notes | steady | unchanged; nothing is sent |
 | Recording failed | long buzz (none if the codec does not answer) | steady | the reason |
 
-- **The recorder is its own thread** (`apps/note4/src/voice.rs`), above the main task and
+- **The recorder is its own thread** (`zectrix_voice::recorder`), above the main task and
   below the Wi-Fi driver. A panel refresh blocks the main task for ~0.8 s and TLS for long
   stretches, but the audio DMA rings hold only 128 ms. The thread also watches OK itself, so
   a hold is noticed during a refresh or a fetch. A tap still acts through the main loop.
