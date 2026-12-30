@@ -8,12 +8,16 @@
 use esp_hal::{
     analog::adc::{Adc, AdcCalCurve, AdcConfig, AdcPin, Attenuation},
     gpio::{Event, Input, Level, Output, OutputConfig, WakeupConfig},
-    peripherals::{ADC1, GPIO4, GPIO6, GPIO17, GPIO42, GPIO46, LPWR},
-    rtc_cntl::sleep::{LowPower, RtcSleepConfig},
+    peripherals::{ADC1, GPIO4, GPIO6, GPIO17, GPIO42, GPIO46, LPWR, RTC_TIMER},
+    rtc_cntl::{
+        Rtc,
+        sleep::{LowPower, RtcSleepConfig},
+    },
     time::{Duration, Instant},
 };
 
 use crate::battery;
+use crate::schedule::RtcTime;
 
 /// The GPIO17 power latch.
 pub struct PowerLatch<'d> {
@@ -56,6 +60,20 @@ pub fn deep_sleep(lpwr: LPWR<'_>, wake_button: &mut Input<'_>, timeout: Option<D
         low_power.set_wakeup_deadline(Instant::now() + timeout);
     }
     low_power.sleep_deep(RtcSleepConfig::deep())
+}
+
+/// The RTC timer now, for [`crate::schedule`].
+pub fn rtc_time(timer: &mut RTC_TIMER<'_>) -> RtcTime {
+    // Latches the count into the registers read below (and converts it at the current
+    // calibration, which esp-hal does not give out otherwise).
+    let us = Rtc::new(timer.reborrow()).time_since_power_up().as_micros();
+    let regs = RTC_TIMER::regs();
+    let high = regs.time_high0().read().timer_value0_high().bits();
+    let low = regs.time_low0().read().timer_value0_low().bits();
+    RtcTime {
+        ticks: u64::from(high) << 32 | u64::from(low),
+        us,
+    }
 }
 
 /// Last resort after a panic, for `esp-backtrace`'s `custom-halt` hook. Without it the
