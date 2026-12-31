@@ -103,6 +103,41 @@ impl RequestBody for NoBody {
     }
 }
 
+/// Where a response body goes. The buffer is handed out piece by piece, so an implementation
+/// may let another task use the part that was filled already.
+pub trait ResponseBody {
+    /// The head of the response, before its body.
+    fn head(&mut self, _: &ResponseHead) {}
+
+    /// All the room that is left; empty when full.
+    fn space(&mut self) -> &mut [u8];
+
+    /// The first `n` bytes of [`space`](Self::space) are filled.
+    fn filled(&mut self, n: usize);
+}
+
+/// A response body in a plain buffer.
+pub struct Buffer<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> Buffer<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+}
+
+impl ResponseBody for Buffer<'_> {
+    fn space(&mut self) -> &mut [u8] {
+        &mut self.buf[self.len..]
+    }
+
+    fn filled(&mut self, n: usize) {
+        self.len += n;
+    }
+}
+
 /// Where an exchange failed. `E` is the connection's error.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExchangeError<E> {
@@ -128,7 +163,7 @@ pub async fn exchange<S: Read + Write>(
     conn: &mut S,
     request: &[u8],
     body: &mut dyn RequestBody,
-    response: &mut [u8],
+    response: &mut dyn ResponseBody,
 ) -> Result<(ResponseHead, usize), ExchangeError<S::Error>> {
     enter(Phase::Request);
     write_all(conn, request).await?;
@@ -179,7 +214,7 @@ async fn send_body<S: Write>(
 
 async fn read_response<S: Read>(
     conn: &mut S,
-    body: &mut [u8],
+    body: &mut dyn ResponseBody,
 ) -> Result<(ResponseHead, usize), ExchangeError<S::Error>> {
     // Read until the end of the head; whatever follows it is the start of the body.
     let mut head_buf = [0u8; 1024];
@@ -203,22 +238,23 @@ async fn read_response<S: Read>(
     };
     let head = http::parse_head(&head_buf[..head_end]).map_err(ExchangeError::Head)?;
 
-    let early = filled - head_end;
-    if early > body.len() {
-        return Err(ExchangeError::BodyTooLarge);
-    }
-    body[..early].copy_from_slice(&head_buf[head_end..filled]);
-    let mut body_len = early;
     enter(Phase::Body);
+    body.head(&head);
+    let early = filled - head_end;
     let want = head.content_length;
-    if want.is_some_and(|w| w > body.len()) {
+    let space = body.space();
+    if early.max(want.unwrap_or(0)) > space.len() {
         return Err(ExchangeError::BodyTooLarge);
     }
+    space[..early].copy_from_slice(&head_buf[head_end..filled]);
+    body.filled(early);
+    let mut body_len = early;
     loop {
         if want.is_some_and(|w| body_len >= w) {
             break;
         }
-        if body_len == body.len() {
+        let space = body.space();
+        if space.is_empty() {
             // Buffer full with no length given: anything more is too much.
             let mut probe = [0u8; 1];
             if conn.read(&mut probe).await.map_err(ExchangeError::Io)? != 0 {
@@ -226,14 +262,12 @@ async fn read_response<S: Read>(
             }
             break;
         }
-        let n = conn
-            .read(&mut body[body_len..])
-            .await
-            .map_err(ExchangeError::Io)?;
+        let n = conn.read(space).await.map_err(ExchangeError::Io)?;
         if n == 0 {
             break;
         }
         received_more(n);
+        body.filled(n);
         body_len += n;
     }
     Ok((head, body_len))
@@ -335,6 +369,16 @@ mod tests {
         }
     }
 
+    /// [`super::exchange`] into a plain buffer.
+    async fn exchange(
+        conn: &mut Mock,
+        request: &[u8],
+        body: &mut dyn RequestBody,
+        response: &mut [u8],
+    ) -> Result<(ResponseHead, usize), ExchangeError<ErrorKind>> {
+        super::exchange(conn, request, body, &mut Buffer::new(response)).await
+    }
+
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world";
 
     #[test]
@@ -419,6 +463,38 @@ mod tests {
         conn.fail_after = Some(20_000);
         let (head, _) = block_on(exchange(&mut conn, b"POST", &mut body, &mut [0u8; 32])).unwrap();
         assert_eq!(head.status, 413);
+    }
+
+    #[test]
+    fn a_body_arrives_piece_by_piece_after_its_head() {
+        let _turn = TURN.lock().unwrap();
+        #[derive(Default)]
+        struct Steps {
+            status: u16,
+            space: Vec<u8>,
+            seen: Vec<usize>,
+        }
+        impl ResponseBody for Steps {
+            fn head(&mut self, head: &ResponseHead) {
+                assert!(self.seen.is_empty());
+                self.status = head.status;
+                self.space = std::vec![0; head.content_length.unwrap()];
+            }
+            fn space(&mut self) -> &mut [u8] {
+                assert_eq!(self.status, 200);
+                let at = self.seen.iter().sum();
+                &mut self.space[at..]
+            }
+            fn filled(&mut self, n: usize) {
+                self.seen.push(n);
+            }
+        }
+        let mut conn = Mock::new(OK);
+        let mut out = Steps::default();
+        let r = block_on(super::exchange(&mut conn, b"GET", &mut NoBody, &mut out));
+        assert_eq!(r.unwrap().1, 11);
+        assert_eq!(out.space, b"hello world");
+        assert!(out.seen.len() > 1 && out.seen.iter().sum::<usize>() == 11);
     }
 
     #[test]

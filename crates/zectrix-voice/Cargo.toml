@@ -2,14 +2,47 @@
 name = "zectrix-voice"
 version = "0.1.0"
 edition.workspace = true
-description = "Push-to-talk logic for the ZECTRIX NOTE4: the recording, its base64 upload body and what to do when the upload fails (host-tested)"
+description = "Push-to-talk for the ZECTRIX NOTE4 / NOTE4C: the recording, its base64 upload body, what to do when the upload fails, playing a spoken answer (host-tested); feature hal: the audio thread"
 license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+# The audio thread and the upload on the ESP32-S3. Without it only the logic builds.
+hal = [
+    "zectrix-board/hal",
+    "zectrix-net/hal",
+    "dep:critical-section",
+    "dep:embassy-futures",
+    "dep:embassy-net",
+    "dep:embassy-time",
+    "dep:es8311",
+    "dep:esp-hal",
+    "dep:esp-radio",
+    "dep:esp-radio-rtos-driver",
+    "dep:esp-rtos",
+    "dep:log",
+    "dep:mbedtls-rs",
+    "dep:static_cell",
+]
+
 [dependencies]
 zectrix-board.workspace = true
 zectrix-net.workspace = true
+zectrix-screen.workspace = true
+critical-section = { workspace = true, optional = true }
+embassy-futures = { workspace = true, optional = true }
+embassy-net = { workspace = true, optional = true }
+embassy-time = { workspace = true, optional = true }
+es8311 = { workspace = true, optional = true }
+esp-hal = { workspace = true, optional = true }
+esp-radio = { workspace = true, optional = true }
+esp-radio-rtos-driver = { workspace = true, optional = true }
+esp-rtos = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+mbedtls-rs = { workspace = true, optional = true }
+static_cell = { workspace = true, optional = true }
 
 [dev-dependencies]
 embassy-futures.workspace = true

@@ -17,7 +17,8 @@ bench = false
 # exception-handler turns CPU exceptions into panics, which src/crash.rs records.
 esp-hal = { workspace = true, features = ["exception-handler"] }
 esp-bootloader-esp-idf.workspace = true
-esp-alloc.workspace = true
+# internal-heap-stats: the least free heap, for X-Net.
+esp-alloc = { workspace = true, features = ["internal-heap-stats"] }
 esp-println.workspace = true
 critical-section.workspace = true
 log.workspace = true
@@ -27,10 +28,15 @@ heapless.workspace = true
 ssd2683.workspace = true
 zectrix-board = { workspace = true, features = ["hal"] }
 zectrix-net = { workspace = true, features = ["hal"] }
+# Voice (used only when build.rs sets cfg(voice_server)).
+zectrix-voice = { workspace = true, features = ["hal"] }
+zectrix-screen.workspace = true
 esp-rtos.workspace = true
 esp-radio.workspace = true
 embassy-executor.workspace = true
 embassy-time.workspace = true
+embassy-futures.workspace = true
+embassy-net.workspace = true
 mbedtls-rs.workspace = true
 tinyrlibc.workspace = true
 

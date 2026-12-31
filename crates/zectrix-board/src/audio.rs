@@ -231,6 +231,27 @@ pub mod beeps {
         Tone::pause(60),
         Tone::new(220, 400, A),
     ];
+    /// Nothing is known about the outcome: [`ERROR`] twice.
+    pub const UNKNOWN: &[Tone] = &[
+        ERROR[0],
+        ERROR[1],
+        ERROR[2],
+        Tone::pause(300),
+        ERROR[0],
+        ERROR[1],
+        ERROR[2],
+    ];
+    /// The server handled the question but could not make speech: two short notes and a
+    /// higher, longer one.
+    pub const NO_SPEECH: &[Tone] = &[
+        Tone::new(880, 60, A),
+        Tone::pause(50),
+        Tone::new(880, 60, A),
+        Tone::pause(50),
+        Tone::new(1_175, 180, A),
+    ];
+    /// Still waiting for the server: a quiet tick.
+    pub const WAIT: &[Tone] = &[Tone::new(990, 20, A / 6)];
     /// Going to sleep: two falling notes.
     pub const SLEEP: &[Tone] = &[
         Tone::new(990, 90, A),
@@ -297,6 +318,22 @@ mod tests {
         // Silence pushes the last beep out of the ring.
         out.pushed += TX_LATENCY_FRAMES + 1;
         assert!(out.drained());
+    }
+
+    #[test]
+    fn long_signals_fit_the_queue() {
+        // A wait tick may still be queued in front.
+        for tones in [beeps::UNKNOWN, beeps::NO_SPEECH] {
+            let mut out = Playout::new();
+            out.queue(beeps::WAIT);
+            out.queue(tones);
+            let mut n = 0;
+            while out.next_tone().is_some() {
+                n += 1;
+            }
+            let want: u32 = beeps::WAIT.iter().chain(tones).map(Tone::frames).sum();
+            assert_eq!(n, want);
+        }
     }
 
     #[test]

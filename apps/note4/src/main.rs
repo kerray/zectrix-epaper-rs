@@ -41,7 +41,7 @@ mod lab;
 #[cfg(screen_server)]
 mod remote;
 #[cfg(screen_server)]
-mod voice;
+use zectrix_voice::recorder as voice;
 
 /// Without a server there is nobody to ask, so OK held does nothing.
 #[cfg(not(screen_server))]

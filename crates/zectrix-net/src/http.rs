@@ -105,6 +105,12 @@ pub fn sibling_path<const N: usize>(path: &str, name: &str) -> Option<heapless::
     Some(out)
 }
 
+/// Whether the query of `path` has exactly the parameter `param` (`name=value`).
+pub fn has_param(path: &str, param: &str) -> bool {
+    path.split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|p| p == param))
+}
+
 /// The request methods the device uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -236,6 +242,14 @@ impl ContainsIgnoreCase for str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_a_whole_parameter() {
+        assert!(has_param("/voice?device=x&reply=audio", "reply=audio"));
+        assert!(has_param("/voice?reply=audio", "reply=audio"));
+        assert!(!has_param("/voice?reply=audio2", "reply=audio"));
+        assert!(!has_param("/reply=audio", "reply=audio"));
+    }
 
     #[test]
     fn writes_get_with_extra_headers() {

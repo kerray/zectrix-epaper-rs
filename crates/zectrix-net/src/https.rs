@@ -10,7 +10,7 @@ use mbedtls_rs::{
     Certificate, ClientSessionConfig, Session, SessionConfig, SessionError, TlsReference, X509,
 };
 
-use crate::exchange::{self, ExchangeError, NoBody, RequestBody, enter};
+use crate::exchange::{self, Buffer, ExchangeError, NoBody, RequestBody, ResponseBody, enter};
 use crate::http::{self, HeadError, ResponseHead};
 
 pub use crate::exchange::{Phase, phase, received, sent};
@@ -37,7 +37,8 @@ pub struct Endpoint<'a> {
     pub known_ip: Option<IpAddress>,
 }
 
-/// A completed fetch. The body is in the caller's buffer, `body[..body_len]`.
+/// A completed fetch. The body is in the caller's buffer, `body[..body_len]`. `body_len` is
+/// less than `head.content_length` if the connection closed early.
 #[derive(Debug)]
 pub struct Response {
     pub head: ResponseHead,
@@ -112,7 +113,8 @@ pub async fn send(
         tx: &mut tx,
         quiet: SOCKET_TIMEOUT,
     };
-    send_body(method, stack, tls, ep, extra, upload, body).await
+    let mut body = Buffer::new(body);
+    send_body(method, stack, tls, ep, extra, upload, &mut body).await
 }
 
 /// A request body and what sending it needs.
@@ -125,7 +127,7 @@ pub struct Upload<'a> {
     pub quiet: Duration,
 }
 
-/// [`send`] with a request body.
+/// [`send`] with a request body, and the response wherever `body` puts it.
 pub async fn send_body(
     method: http::Method,
     stack: Stack<'_>,
@@ -133,7 +135,7 @@ pub async fn send_body(
     ep: Endpoint<'_>,
     extra: &[(&str, &str)],
     upload: Upload<'_>,
-    body: &mut [u8],
+    body: &mut dyn ResponseBody,
 ) -> Result<Response, FetchError> {
     let Upload {
         body: send,

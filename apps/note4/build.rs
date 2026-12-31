@@ -33,7 +33,8 @@ const BATTERY_MAX: usize = 10;
 /// - `VOICE_URL`: optional, where spoken questions go (docs/INTERACTIVE.md,
 ///   "Push-to-talk"). Must be on the host and port of `SCREEN_URL`. Default: `SCREEN_URL`
 ///   with its last path segment replaced by `voice`, so `https://host/a/screen?device=note4`
-///   gives `https://host/a/voice?device=note4`.
+///   gives `https://host/a/voice?device=note4`. One with `reply=audio` is `apps/note4c`'s and
+///   is ignored with a warning, so both apps can share a `.env`.
 /// - `SCREEN_CA_PEM`: optional path to a PEM trust anchor (default ISRG Root X1).
 ///
 /// Sets `cfg(screen_server)` when configured.
@@ -65,9 +66,18 @@ fn config() {
     }
     url.check_request_fits(&id, &headers, "SCREEN_URL and SCREEN_KEY");
 
-    let voice = match src.get("VOICE_URL") {
+    let voice = src
+        .get("VOICE_URL")
+        .map(|v| Url::parse("VOICE_URL", &v, src.origin()))
+        .filter(|v| {
+            let ours = !zectrix_net::http::has_param(&v.path, "reply=audio");
+            if !ours {
+                build_config::warn("VOICE_URL has reply=audio, so it is for apps/note4c: ignored");
+            }
+            ours
+        });
+    let voice = match voice {
         Some(v) => {
-            let v = Url::parse("VOICE_URL", &v, src.origin());
             assert!(
                 (&v.host, v.port) == (&url.host, url.port),
                 "VOICE_URL must be on the same host and port as SCREEN_URL."

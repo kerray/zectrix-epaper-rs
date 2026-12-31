@@ -7,14 +7,16 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Dummy build-time configuration so apps/note4c compiles and apps/note4 builds with
-  # server screens; the images are never flashed.
+  # Dummy build-time configuration so apps/note4c compiles with voice and apps/note4 builds
+  # with server screens (it ignores this VOICE_URL); the images are never flashed.
   WIFI_SSID: ci-dummy
   WIFI_PASSWORD: ci-dummy-password
   FRAME_URL: https://frames.example.com/frame?device=note4c
   FRAME_KEY: ci-dummy-key
   SCREEN_URL: https://screens.example.com/api/r/note4/screen?device=note4
   SCREEN_KEY: ci-dummy-key
+  VOICE_URL: https://voice.example.com/voice?device=note4c&reply=audio
+  VOICE_KEY: ci-dummy-key
 
 jobs:
   host-tests:
@@ -59,3 +61,13 @@ jobs:
         env:
           SCREEN_URL: ""
         run: cargo clippy --locked --release -- -D warnings
+      # The NOTE4C also builds without voice (no VOICE_URL).
+      - name: Build and clippy without voice
+        if: matrix.app == 'note4c'
+        working-directory: apps/note4c
+        env:
+          VOICE_URL: ""
+          VOICE_KEY: ""
+        run: |
+          cargo build --locked --release
+          cargo clippy --locked --release -- -D warnings

@@ -1,8 +1,9 @@
 //! State kept across deep sleep in RTC fast memory: the last frame's ETag, whether the
 //! panel shows a frame, the number of failed fetches and failed panel refreshes in a row,
-//! and what the previous wake measured and drew (reported to the server on the next fetch).
+//! what the previous wake measured and drew (reported to the server on the next fetch), when
+//! the next refresh is planned, and the speaker volume.
 
-const MAGIC: u32 = 0x5754_4832; // "WTH2"; bump whenever the layout below changes
+const MAGIC: u32 = 0x5754_4833; // "WTH3"; bump whenever the layout below changes
 const ETAG_CAP: usize = zectrix_net::http::ETAG_MAX;
 pub const DISPLAY_CAP: usize = 40;
 
@@ -18,6 +19,10 @@ static mut S_DISPLAY_FAILS: u32 = 0;
 static mut S_HAVE_FRAME: u32 = 0;
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut S_BATTERY_MV: u32 = 0;
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut S_REFRESH_AT: u64 = 0;
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut S_VOLUME: u32 = 0;
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut S_ETAG_LEN: u32 = 0;
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
@@ -35,6 +40,11 @@ pub struct State {
     pub have_frame: bool,
     /// Battery reading of the previous wake (0 = none).
     pub battery_mv: u32,
+    /// The planned refresh as a count of the RTC timer (0 = none), see
+    /// `zectrix_board::schedule`.
+    pub refresh_at: u64,
+    /// Speaker volume in percent (0 = never set).
+    pub volume: u8,
     /// Result of the last panel refresh, e.g. `frame ok 19.4s` (empty = none since power-up).
     pub display: heapless::String<DISPLAY_CAP>,
     etag: heapless::String<ETAG_CAP>,
@@ -75,6 +85,8 @@ pub fn load() -> State {
             display_fails: *core::ptr::addr_of!(S_DISPLAY_FAILS),
             have_frame: *core::ptr::addr_of!(S_HAVE_FRAME) == 1,
             battery_mv: *core::ptr::addr_of!(S_BATTERY_MV),
+            refresh_at: *core::ptr::addr_of!(S_REFRESH_AT),
+            volume: *core::ptr::addr_of!(S_VOLUME) as u8,
             display: load_str(
                 &*core::ptr::addr_of!(S_DISPLAY),
                 *core::ptr::addr_of!(S_DISPLAY_LEN),
@@ -100,6 +112,8 @@ pub fn store(st: &State) {
         *core::ptr::addr_of_mut!(S_DISPLAY_FAILS) = st.display_fails;
         *core::ptr::addr_of_mut!(S_HAVE_FRAME) = u32::from(st.have_frame);
         *core::ptr::addr_of_mut!(S_BATTERY_MV) = st.battery_mv;
+        *core::ptr::addr_of_mut!(S_REFRESH_AT) = st.refresh_at;
+        *core::ptr::addr_of_mut!(S_VOLUME) = u32::from(st.volume);
         *core::ptr::addr_of_mut!(S_MAGIC) = MAGIC;
     }
 }

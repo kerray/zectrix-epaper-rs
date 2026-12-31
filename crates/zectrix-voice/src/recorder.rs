@@ -1,4 +1,4 @@
-//! Push-to-talk: the recorder thread (docs/INTERACTIVE.md, "Push-to-talk").
+//! Push-to-talk: the audio thread (feature `hal`; docs/INTERACTIVE.md, "Push-to-talk").
 //!
 //! The recorder is its own thread, above the main task and below Wi-Fi: a panel refresh
 //! (~0.8 s), a TLS handshake or a fetch in the main task blocks for longer than the 128 ms
@@ -14,10 +14,15 @@
 //! [`STATE`] says who owns the recording buffer. It is the recorder's while `RECORDING`
 //! and the main task's while `DONE`; no recording starts until the main task is through
 //! with the last one, and then there is no beep either.
+//!
+//! With [`start_conversation`] (docs/VOICE_ONLY.md) the audio path stays on after the first
+//! question, until [`disarm`]: the thread also plays the spoken [`answer`] while it arrives,
+//! the main task's [`cue`]s and a waiting tick, and reads Up and Down for the volume. The
+//! main task only moves data, so it may block for as long as TLS needs.
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use critical_section::Mutex;
 use embassy_time::Timer;
@@ -28,8 +33,8 @@ use esp_hal::{
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
     peripherals::{
-        DMA_CH0, GPIO0, GPIO3, GPIO14, GPIO15, GPIO16, GPIO38, GPIO42, GPIO45, GPIO46, GPIO47,
-        GPIO48, I2C0, I2S0,
+        DMA_CH0, GPIO0, GPIO3, GPIO14, GPIO15, GPIO16, GPIO18, GPIO38, GPIO39, GPIO42, GPIO45,
+        GPIO46, GPIO47, GPIO48, I2C0, I2S0,
     },
     time::{Duration, Instant, Rate},
 };
@@ -42,13 +47,17 @@ use zectrix_board::audio::{
 use zectrix_board::audio_hal::{self, I2sParts, Streams};
 use zectrix_board::pins;
 use zectrix_board::power::{self, AudioPower};
+use zectrix_net::exchange::ResponseBody;
+use zectrix_net::http::ResponseHead;
 use zectrix_net::report::Recorder as Activity;
 use zectrix_screen::{Button, ButtonConfig, Buttons, Event};
-use zectrix_voice::Take;
 
-use crate::input::now_ms;
+use crate::Take;
+use crate::playback::Playback;
+use crate::reply::audio_len;
+use crate::talk::{DEFAULT_VOLUME, Situation, Talk, Ticker, step_volume, valid_volume};
 
-/// Not listening to OK (before [`start`], in the lab, on the way to sleep).
+/// Not listening to OK (before [`start`], in the NOTE4's lab, on the way to sleep).
 const OFF: u8 = 0;
 /// OK held starts a recording.
 const ARMED: u8 = 1;
@@ -67,6 +76,21 @@ static USED: AtomicBool = AtomicBool::new(false);
 static RADIO_STARTED: AtomicBool = AtomicBool::new(false);
 static RESULT: Mutex<Cell<Outcome>> = Mutex::new(Cell::new(Err(Fault::Codec)));
 static CONTEXT: StaticCell<Recorder> = StaticCell::new();
+
+static VOLUME: AtomicU8 = AtomicU8::new(DEFAULT_VOLUME);
+/// The [`Cue`] to play next, 0 for none.
+static CUE: AtomicU8 = AtomicU8::new(0);
+/// Something still comes out of the speaker.
+static SOUNDING: AtomicBool = AtomicBool::new(false);
+/// The thread plays the answer. Set when the answer starts to arrive, cleared by the thread
+/// at the end or when OK stops it. While it is set, the thread reads the first [`ARRIVED`]
+/// bytes of the answer buffer.
+static PLAYING: AtomicBool = AtomicBool::new(false);
+/// This answer was [`PLAYING`] at some time.
+static PLAYED: AtomicBool = AtomicBool::new(false);
+static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+/// No more bytes of the answer will arrive.
+static COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// Recorded frames and the microphone's slot.
 type Outcome = Result<(usize, usize), Fault>;
@@ -103,12 +127,16 @@ const AUDIO_POLL: Duration = Duration::from_millis(5);
 const RAIL_SETTLE: Duration = Duration::from_millis(20);
 /// No microphone data for this long: a ring ran over (or dry) and the stream stopped.
 const STALL: Duration = Duration::from_millis(250);
+/// The same while a question is recorded: go on quickly, because speech is being lost. The
+/// microphone's data comes in pieces of 16 ms at most.
+const GAP: Duration = Duration::from_millis(60);
+/// So many gaps in one recording mean that the audio path does not work.
+const MAX_GAPS: u32 = 20;
 /// Longest wait for the radio's calibration before the audio rail goes on.
 const RADIO_WAIT: Duration = Duration::from_millis(1_000);
 /// Longest wait for the end beep to leave the speaker.
 const TAIL: Duration = Duration::from_millis(1_500);
-/// As in `apps/audio`, where both were tried on the NOTE4.
-const VOLUME: u8 = 70;
+/// As in `apps/audio`, where it was tried on the NOTE4, like [`DEFAULT_VOLUME`].
 const MIC_GAIN: MicGain = MicGain::Db36;
 /// The LED is on while the device is awake, so recording blinks it.
 const BLINK_MS: u64 = 125;
@@ -139,24 +167,73 @@ struct Recorder {
     /// plain register accesses.
     pin: Input<'static>,
     led: Output<'static>,
-    ok: Buttons,
+    buttons: Buttons,
+    talkback: Option<Talkback>,
+}
+
+/// Buttons that only a conversation reads here.
+struct Talkback {
+    up: Input<'static>,
+    down: Input<'static>,
+}
+
+/// A sound the main task asks for in a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Cue {
+    /// Nothing was done.
+    Error = 1,
+    /// It may have been done or not.
+    Unknown,
+    /// Handled, but there is no speech. It says nothing about whether something was done.
+    NoSpeech,
 }
 
 /// Where the recording buffer is, for [`take`].
 static BUFFER: Mutex<Cell<(usize, usize)>> = Mutex::new(Cell::new((0, 0)));
+/// Where the answer buffer is.
+static ANSWER: Mutex<Cell<(usize, usize)>> = Mutex::new(Cell::new((0, 0)));
 
 /// Start the recorder. Call once, after `esp_rtos::start`. With `woke_by_ok`, an OK that is
 /// still down counts as held since the chip woke; otherwise it must be released first.
 pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool) {
+    spawn(parts, buffer, woke_by_ok, None);
+}
+
+/// Like [`start`], for a device that answers with speech: `answer` is where answers go.
+/// Up and Down change the volume, which starts at `volume` percent.
+pub fn start_conversation(
+    parts: Parts,
+    buffer: &'static mut [u32],
+    woke_by_ok: bool,
+    (up, down): (GPIO39<'static>, GPIO18<'static>),
+    answer: &'static mut [u8],
+    volume: u8,
+) {
+    VOLUME.store(valid_volume(volume), Ordering::Release);
+    critical_section::with(|cs| {
+        ANSWER
+            .borrow(cs)
+            .set((answer.as_mut_ptr() as usize, answer.len()));
+    });
+    let pull_up = InputConfig::default().with_pull(Pull::Up);
+    let talkback = Talkback {
+        up: Input::new(up, pull_up),
+        down: Input::new(down, pull_up),
+    };
+    spawn(parts, buffer, woke_by_ok, Some(talkback));
+}
+
+fn spawn(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool, talkback: Option<Talkback>) {
     // SAFETY: see `Recorder::pin`; the main task drives the LED only at start and at sleep.
     let (pin, led) = unsafe { (GPIO0::steal(), GPIO3::steal()) };
     let pin = Input::new(pin, InputConfig::default().with_pull(Pull::Up));
-    let mut ok = Buttons::new(ButtonConfig::default());
+    let mut buttons = Buttons::new(ButtonConfig::default());
     if pin.is_low() {
         if woke_by_ok {
-            ok.input(Button::Ok, true, 0);
+            buttons.input(Button::Ok, true, 0);
         } else {
-            ok.ignore_until_release(Button::Ok, now_ms());
+            buttons.ignore_until_release(Button::Ok, now_ms());
         }
     }
     critical_section::with(|cs| {
@@ -173,7 +250,8 @@ pub fn start(parts: Parts, buffer: &'static mut [u32], woke_by_ok: bool) {
         buffer,
         pin,
         led: Output::new(led, Level::Low, OutputConfig::default()), // on
-        ok,
+        buttons,
+        talkback,
     });
     STATE.store(ARMED, Ordering::Release);
     STARTED.store(true, Ordering::Release);
@@ -221,6 +299,11 @@ pub fn recording() -> bool {
     STATE.load(Ordering::Acquire) == RECORDING
 }
 
+/// An answer plays, or is about to.
+pub fn playing() -> bool {
+    PLAYING.load(Ordering::Acquire)
+}
+
 /// End the recording and throw it away.
 pub fn cancel() {
     CANCEL.store(true, Ordering::Release);
@@ -253,6 +336,98 @@ pub async fn shut_down() {
     }
     error!("the recorder does not stop, cutting the audio rail");
     power::audio_off_after_panic();
+}
+
+/// The volume now, in percent; keep it for the next [`start_conversation`].
+pub fn volume() -> u8 {
+    VOLUME.load(Ordering::Acquire)
+}
+
+/// Play `cue` after what plays now. Pressing OK to stop an answer also drops it.
+pub fn cue(cue: Cue) {
+    CUE.store(cue as u8, Ordering::Release);
+}
+
+/// Nothing plays or is about to. Also true when the audio path is off.
+pub fn quiet() -> bool {
+    !POWERED.load(Ordering::Acquire)
+        || !(PLAYING.load(Ordering::Acquire)
+            || CUE.load(Ordering::Acquire) != 0
+            || SOUNDING.load(Ordering::Acquire))
+}
+
+/// OK stopped the answer that is arriving, so the rest is not needed.
+pub fn answer_stopped() -> bool {
+    PLAYED.load(Ordering::Acquire) && !PLAYING.load(Ordering::Acquire)
+}
+
+/// Receives an answer into the answer buffer. If its head says that it can be played,
+/// playback starts while the body is still arriving. Drop it when no more will come.
+pub struct Answer {
+    base: *mut u8,
+    /// All of the buffer, or the length of the audio.
+    room: usize,
+    len: usize,
+    playable: bool,
+}
+
+/// `None` while an answer still plays (never during a question), or without a buffer.
+pub fn answer() -> Option<Answer> {
+    let (at, room) = critical_section::with(|cs| ANSWER.borrow(cs).get());
+    if room == 0 || PLAYING.load(Ordering::Acquire) {
+        return None;
+    }
+    PLAYED.store(false, Ordering::Release);
+    Some(Answer {
+        base: at as *mut u8,
+        room,
+        len: 0,
+        playable: false,
+    })
+}
+
+impl ResponseBody for Answer {
+    fn head(&mut self, head: &ResponseHead) {
+        if let Some(len) = audio_len(head).filter(|&len| len <= self.room) {
+            self.room = len;
+            self.playable = true;
+            ARRIVED.store(0, Ordering::Release);
+            COMPLETE.store(false, Ordering::Release);
+            PLAYING.store(true, Ordering::Release);
+            PLAYED.store(true, Ordering::Release);
+        }
+    }
+
+    fn space(&mut self) -> &mut [u8] {
+        // SAFETY: `start_conversation` got this buffer for good. Only the one `Answer` of
+        // this question writes to it, and the audio thread only reads the `len` bytes before
+        // this part (ARRIVED), so nothing else refers to it.
+        unsafe { core::slice::from_raw_parts_mut(self.base.add(self.len), self.room - self.len) }
+    }
+
+    fn filled(&mut self, n: usize) {
+        self.len += n;
+        if self.playable {
+            ARRIVED.store(self.len, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        COMPLETE.store(true, Ordering::Release);
+    }
+}
+
+/// What has arrived of the answer, and whether that is all.
+fn arrived() -> (&'static [u8], bool) {
+    let (at, room) = critical_section::with(|cs| ANSWER.borrow(cs).get());
+    // In this order: once it is complete, ARRIVED is final.
+    let complete = COMPLETE.load(Ordering::Acquire);
+    let len = ARRIVED.load(Ordering::Acquire).min(room);
+    // SAFETY: these bytes are written, and stay as they are while PLAYING is set.
+    let pcm = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
+    (pcm, complete)
 }
 
 /// A finished recording. The next one can start when this is dropped.
@@ -300,6 +475,10 @@ pub fn take() -> Option<Result<Recording, Fault>> {
     })
 }
 
+fn now_ms() -> u64 {
+    Instant::now().duration_since_epoch().as_millis()
+}
+
 fn sleep(d: Duration) {
     CurrentThreadHandle::get().delay(d);
 }
@@ -309,7 +488,7 @@ extern "C" fn run(context: *mut c_void) {
     let r = unsafe { &mut *context.cast::<Recorder>() };
     loop {
         sleep(IDLE_POLL);
-        while let Some(event) = r.poll_ok() {
+        while let Some(event) = r.poll_buttons() {
             if event == Event::TalkStart
                 && STATE
                     .compare_exchange(ARMED, RECORDING, Ordering::AcqRel, Ordering::Acquire)
@@ -322,14 +501,18 @@ extern "C" fn run(context: *mut c_void) {
 }
 
 impl Recorder {
-    fn poll_ok(&mut self) -> Option<Event> {
+    fn poll_buttons(&mut self) -> Option<Event> {
         let t = now_ms();
-        self.ok.input(Button::Ok, self.pin.is_low(), t);
-        self.ok.poll(t)
+        self.buttons.input(Button::Ok, self.pin.is_low(), t);
+        if let Some(b) = &self.talkback {
+            self.buttons.input(Button::Up, b.up.is_low(), t);
+            self.buttons.input(Button::Down, b.down.is_low(), t);
+        }
+        self.buttons.poll(t)
     }
 
-    /// One recording with everything around it: power up, record, hand over, end beep,
-    /// power down.
+    /// One recording with everything around it: power up, record, hand over, end beep, (in a
+    /// conversation: answers and more questions,) power down.
     fn session(&mut self) {
         CANCEL.store(false, Ordering::Release);
         let t = Instant::now();
@@ -379,7 +562,7 @@ impl Recorder {
         .with_scl(p.scl);
         let mut codec = Es8311::new(i2c, pins::I2C_ADDR_CODEC);
         let config = CodecConfig {
-            volume: VOLUME,
+            volume: volume(),
             mic_gain: MIC_GAIN,
             ..CodecConfig::default()
         };
@@ -388,17 +571,10 @@ impl Recorder {
                 // The rings ran unattended during the setup.
                 streams.restart();
                 let mut out = Playout::new();
-                let result = self.record(&mut streams, &mut power, &mut out);
-                self.led.set_low(); // on, as before
-                if result.is_err() {
-                    streams.restart();
+                self.question(&mut streams, &mut power, &mut out);
+                if self.talkback.is_some() {
+                    self.converse(&mut streams, &mut power, &mut out, &mut codec);
                 }
-                power.set_speaker(true);
-                out.queue(match result {
-                    Ok(_) => beeps::STOP,
-                    Err(_) => beeps::ERROR,
-                });
-                hand_over(result);
                 let t = Instant::now();
                 while !out.drained() && t.elapsed() < TAIL {
                     sleep(AUDIO_POLL);
@@ -424,6 +600,21 @@ impl Recorder {
         POWERED.store(false, Ordering::Release);
     }
 
+    /// Record a question, hand it over and start the end beep.
+    fn question(&mut self, streams: &mut Streams, power: &mut AudioPower<'_>, out: &mut Playout) {
+        let result = self.record(streams, power, out);
+        self.led.set_low(); // on, as before
+        if result.is_err() {
+            streams.restart();
+        }
+        power.set_speaker(true);
+        out.queue(match result {
+            Ok(_) => beeps::STOP,
+            Err(_) => beeps::ERROR,
+        });
+        hand_over(result);
+    }
+
     /// Start beep, then record until OK is released, the time is up or it is cancelled.
     fn record(
         &mut self,
@@ -439,26 +630,30 @@ impl Recorder {
         power.set_speaker(true);
         out.queue(beeps::RECORD);
         let mut take = Take::new(skip);
-        let mut early_stalls = 0;
+        let mut gaps = 0;
         let mut last_rx = Instant::now();
         info!("recording");
         loop {
             sleep(AUDIO_POLL);
             if drain(streams, |f| take.push(buffer, f)) > 0 {
                 last_rx = Instant::now();
-            } else if last_rx.elapsed() > STALL {
-                error!("I2S stalled after {} frames", take.len());
-                early_stalls += 1;
-                if !take.is_empty() || early_stalls > 3 {
+            } else if last_rx.elapsed() > GAP {
+                // Joining Wi-Fi can keep this thread waiting for longer than the rings last,
+                // and then the stream stops for good.
+                gaps += 1;
+                warn!("I2S stopped after {} frames, gap {gaps}", take.len());
+                if gaps > MAX_GAPS {
                     return Err(Fault::Stalled);
                 }
-                // Still in the beep, so nobody has spoken: start over. The radio's
-                // calibration after a wake can hold everything up for this long.
                 streams.restart();
-                *out = Playout::new();
-                power.set_speaker(true);
-                out.queue(beeps::RECORD);
-                take = Take::new(skip);
+                if take.is_empty() {
+                    // Still in the beep, so nobody has spoken: start over.
+                    *out = Playout::new();
+                    power.set_speaker(true);
+                    out.queue(beeps::RECORD);
+                    take = Take::new(skip);
+                }
+                // Otherwise go on: a short gap is better than a lost question.
                 last_rx = Instant::now();
             }
             feed(streams, out);
@@ -477,8 +672,13 @@ impl Recorder {
                 return Ok((0, 0));
             }
             let mut released = false;
-            while let Some(event) = self.poll_ok() {
-                released |= event == Event::TalkEnd;
+            while let Some(event) = self.poll_buttons() {
+                match event {
+                    Event::TalkEnd => released = true,
+                    // Up or Down (read here only in a conversation) cancels, as on the NOTE4.
+                    Event::Up | Event::Down | Event::Back | Event::Off => cancel(),
+                    Event::TalkStart | Event::Select => {}
+                }
             }
             if released || take.is_full(buffer) {
                 let levels = take.levels();
@@ -491,6 +691,133 @@ impl Recorder {
                 return Ok((take.len(), levels.mic_slot()));
             }
         }
+    }
+
+    /// After the first question of a conversation: play what the main task sends and take
+    /// further questions, until [`disarm`].
+    fn converse(
+        &mut self,
+        streams: &mut Streams,
+        power: &mut AudioPower<'_>,
+        out: &mut Playout,
+        codec: &mut Es8311<I2c<'_, esp_hal::Blocking>>,
+    ) {
+        let (mut talk, mut ticker) = (Talk::default(), Ticker::default());
+        let mut play: Option<Playback> = None;
+        // After a stop or a stall the ring still holds old sound: the amplifier stays off
+        // until `out.pushed` is past this.
+        let mut mute: Option<u32> = None;
+        let mut last_rx = Instant::now();
+        CUE.store(0, Ordering::Release);
+        SOUNDING.store(true, Ordering::Release); // the end beep
+        loop {
+            sleep(AUDIO_POLL);
+            let state = STATE.load(Ordering::Acquire);
+            if state == OFF {
+                break;
+            }
+            if drain(streams, |_| {}) > 0 {
+                last_rx = Instant::now();
+            } else if last_rx.elapsed() > STALL {
+                warn!("I2S stalled, starting it again");
+                power.set_speaker(false);
+                streams.restart();
+                mute = Some(out.pushed.wrapping_add(TX_LATENCY_FRAMES));
+                last_rx = Instant::now();
+            }
+
+            let situation = if PLAYING.load(Ordering::Acquire) {
+                Situation::Playing
+            } else if state == DONE {
+                Situation::Busy
+            } else {
+                Situation::Idle
+            };
+            while let Some(event) = self.poll_buttons() {
+                talk.event(event, situation);
+                // On release, and only of a short press: Down is also the power key.
+                if let Event::Up | Event::Down = event {
+                    let v = step_volume(volume(), event == Event::Up);
+                    VOLUME.store(v, Ordering::Release);
+                    info!("volume {v} %");
+                    if let Err(e) = codec.set_volume(v) {
+                        warn!("volume: {e:?}");
+                    }
+                    // An answer is heard at the new volume anyway.
+                    if situation != Situation::Playing {
+                        out.queue(beeps::TICK);
+                    }
+                }
+            }
+            if talk.level(self.buttons.is_down(Button::Ok), situation) {
+                info!("answer stopped");
+                power.set_speaker(false);
+                mute = Some(out.pushed.wrapping_add(TX_LATENCY_FRAMES));
+                play = None;
+                CUE.store(0, Ordering::Release);
+                PLAYING.store(false, Ordering::Release);
+            }
+            if talk.wanted()
+                && STATE
+                    .compare_exchange(ARMED, RECORDING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                CANCEL.store(false, Ordering::Release);
+                CUE.store(0, Ordering::Release);
+                talk.started();
+                // The start beep must be the next sound: the recording skips its length.
+                *out = Playout::new();
+                mute = None;
+                self.question(streams, power, out);
+                last_rx = Instant::now();
+                continue;
+            }
+
+            if ticker.poll(situation == Situation::Busy, now_ms()) {
+                out.queue(beeps::WAIT);
+            }
+            let playing = PLAYING.load(Ordering::Acquire);
+            if !playing && CUE.load(Ordering::Acquire) != 0 {
+                // Before the cue is taken, so that `quiet` never sees neither.
+                SOUNDING.store(true, Ordering::Release);
+                match CUE.swap(0, Ordering::AcqRel) {
+                    c if c == Cue::Error as u8 => out.queue(beeps::ERROR),
+                    c if c == Cue::Unknown as u8 => out.queue(beeps::UNKNOWN),
+                    c if c == Cue::NoSpeech as u8 => out.queue(beeps::NO_SPEECH),
+                    _ => {}
+                }
+            }
+            if playing {
+                let player = play.get_or_insert_default();
+                let (pcm, complete) = arrived();
+                let mut ended = false;
+                feed_with(streams, out, || {
+                    player.next(pcm, complete).unwrap_or_else(|| {
+                        ended = true;
+                        0
+                    })
+                });
+                if ended {
+                    info!("played {} B, {} gaps", player.position(), player.gaps());
+                    play = None;
+                    SOUNDING.store(true, Ordering::Release);
+                    PLAYING.store(false, Ordering::Release);
+                }
+            } else {
+                feed(streams, out);
+            }
+
+            let sounding = playing || !out.drained();
+            SOUNDING.store(sounding, Ordering::Release);
+            if mute.is_some_and(|until| out.pushed.wrapping_sub(until).cast_signed() > 0) {
+                mute = None;
+            }
+            let on = sounding && mute.is_none();
+            if on != power.speaker_is_on() {
+                power.set_speaker(on);
+            }
+        }
+        PLAYING.store(false, Ordering::Release);
     }
 
     /// The codec is about to lose its supply: leave its bus lines low or floating, or they
@@ -529,10 +856,15 @@ fn drain(streams: &mut Streams, mut each: impl FnMut([u8; FRAME_BYTES])) -> usiz
 
 /// Fill the TX ring with beeps or silence. TX makes the clocks, so it must never run dry.
 fn feed(streams: &mut Streams, out: &mut Playout) {
+    feed_with(streams, out, || 0);
+}
+
+/// The same with something to play when no beep does.
+fn feed_with(streams: &mut Streams, out: &mut Playout, mut other: impl FnMut() -> i16) {
     while streams.tx().push_with(|buf| {
         let usable = buf.len() - buf.len() % FRAME_BYTES;
         for f in buf[..usable].chunks_exact_mut(FRAME_BYTES) {
-            let s = out.next_tone().unwrap_or(0);
+            let s = out.next_tone().unwrap_or_else(&mut other);
             out.pushed = out.pushed.wrapping_add(1);
             if s != 0 {
                 out.last_sound = out.pushed;

@@ -46,8 +46,13 @@ build app:
 clippy app:
     cd {{root}}/apps/{{app}} && cargo clippy --locked --release -- -D warnings
 
+# Clippy for the apps without their optional servers (SCREEN_URL, VOICE_URL).
+clippy-plain:
+    cd {{root}}/apps/note4 && SCREEN_URL= cargo clippy --locked --release -- -D warnings
+    cd {{root}}/apps/note4c && VOICE_URL= cargo clippy --locked --release -- -D warnings
+
 # Build all apps, run tests and clippy (what CI does).
-check: test (build "note4") (build "note4c") (build "audio") (clippy "note4") (clippy "note4c") (clippy "audio")
+check: test (build "note4") (build "note4c") (build "audio") (clippy "note4") (clippy "note4c") (clippy "audio") clippy-plain
 
 # App image for the ota_0 slot of the factory partition table → target/<app>-app.bin
 # (audio uses the NOTE4C table: its 4032 K ota_0 is the smaller of the two, so the image

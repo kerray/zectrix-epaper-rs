@@ -76,7 +76,7 @@ fn encode_group(bytes: &[u8], out: &mut [u8]) {
 mod tests {
     use super::*;
     use zectrix_board::audio::frame;
-    use zectrix_net::exchange::{CHUNK, exchange};
+    use zectrix_net::exchange::{Buffer, CHUNK, exchange};
 
     fn encode(bytes: &[u8]) -> String {
         let mut out = String::new();
@@ -195,7 +195,8 @@ mod tests {
         let mut conn = Slow(Vec::new(), b"HTTP/1.1 200 OK\r\n\r\n");
         let mut body = Base64Pcm::new(&frames, 1);
         assert_eq!(body.total_len(), 1_280_000);
-        let r = exchange(&mut conn, b"HEAD", &mut body, &mut []);
+        let mut out = Buffer::new(&mut []);
+        let r = exchange(&mut conn, b"HEAD", &mut body, &mut out);
         assert_eq!(embassy_futures::block_on(r).unwrap().0.status, 200);
         assert_eq!(conn.0.len(), 4 + 1_280_000);
         assert!(decode(&conn.0[4..]) == pcm);

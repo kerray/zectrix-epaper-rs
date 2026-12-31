@@ -12,10 +12,14 @@
 //!   15 minutes once; after that the server's schedule applies again, to spare a weak
 //!   battery.
 //! - Each request tells the server how the device is doing (see docs/FRAME_PROTOCOL.md):
-//!   `X-Wake`, the previous wake's `X-Battery-mV` and the last refresh's `X-Last-Display`.
+//!   `X-Wake`, `X-Net`, the previous wake's `X-Battery-mV` and the last refresh's `X-Last-Display`.
 //! - Errors never replace the content with something that looks current: the panel keeps
 //!   the last frame and the device retries in 15 minutes. Only before the first frame, or
 //!   after [`FAILS_BEFORE_CARD`] failures in a row, it draws the diagnostic card instead.
+//!
+//! With `VOICE_URL` set, OK **held** asks a question instead ([`voice`],
+//! docs/VOICE_ONLY.md): no frame is fetched, the panel is not touched, and the device then
+//! sleeps for the rest of the time until the refresh that was planned before.
 //!
 //! Diagnostics and the previous run's panic message go on the panel rather than only to
 //! the log: over WSL USB/IP the serial port re-attaches too slowly to catch a run.
@@ -61,11 +65,20 @@ use mbedtls_rs::sys::hook::backend::esp::EspAccel;
 use ssd2683::{NATIVE_FRAME_BYTES, Panel, QuadColor, QuadFrame, Ssd2683};
 use static_cell::{ConstStaticCell, StaticCell};
 use tinyrlibc as _;
+use zectrix_board::led::Signal;
 use zectrix_board::power::{self, Battery, PowerLatch};
-use zectrix_net::{https, wifi};
+#[cfg(voice_server)]
+use zectrix_board::schedule::sleep_rest_ms;
+use zectrix_net::report::{JoinReport, NET_MAX, Recorder, Wake};
+use zectrix_net::{counting, https, wifi};
+#[cfg(voice_server)]
+use zectrix_voice::recorder;
 
 mod crash;
+mod led;
 mod state;
+#[cfg(voice_server)]
+mod voice;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -121,6 +134,10 @@ const RETRY_SLEEP_S: u32 = 15 * 60;
 /// or wake every minute.
 const MIN_SLEEP_S: u32 = 5 * 60;
 const MAX_SLEEP_S: u32 = 12 * 3600;
+/// After a question, if the planned refresh is due or none is known: the wake after this
+/// sleep does it.
+#[cfg(voice_server)]
+const DUE_SLEEP_MS: u64 = 2_000;
 /// After this many failures in a row (about 2 h at 15-minute retries), the diagnostic card
 /// replaces the last frame so a stale frame does not pass for current.
 const FAILS_BEFORE_CARD: u32 = 8;
@@ -151,18 +168,29 @@ enum Outcome {
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
-    let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    let mut p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     // First: keep ourselves powered on battery.
     let _latch = PowerLatch::engage(p.GPIO17);
 
     esp_println::logger::init_logger_from_env();
     // Wi-Fi and mbedtls allocate; the bootloader's RAM is free after boot.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
+    #[cfg(not(voice_server))]
     esp_alloc::heap_allocator!(size: 112 * 1024);
+    // As on the NOTE4, where Wi-Fi, TLS and the audio thread (8 KiB stack) run on it.
+    #[cfg(voice_server)]
+    esp_alloc::heap_allocator!(size: 124 * 1024);
 
     let t0 = Instant::now();
     let cause = esp_hal::system::wakeup_cause();
     let by_timer = cause.contains(WakeupSource::Timer);
+    let started_by = if by_timer {
+        Wake::Timer
+    } else if cause.is_empty() {
+        Wake::Reset
+    } else {
+        Wake::Button
+    };
     let reset = esp_hal::system::reset_reason();
     info!(
         "NOTE4C firmware {} (reset {reset:?}, timer wake {by_timer})",
@@ -186,7 +214,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut led = Output::new(p.GPIO3, Level::Low, OutputConfig::default()); // on
     let pull_up = InputConfig::default().with_pull(Pull::Up);
     let mut ok = Input::new(p.GPIO0, pull_up);
-    let down = Input::new(p.GPIO18, pull_up);
+    let down = Input::new(p.GPIO18.reborrow(), pull_up);
     let charging = Input::new(p.GPIO2, pull_up).is_low();
     let full = Input::new(p.GPIO1, InputConfig::default()).is_high();
 
@@ -198,11 +226,86 @@ async fn main(spawner: Spawner) -> ! {
         waited += 10;
     }
 
+    let mut st = state::load();
+    led::start(spawner);
+    led::show(Signal::Joining);
+    let join = wifi::connect(
+        spawner,
+        p.WIFI,
+        WIFI_SSID,
+        WIFI_PASSWORD,
+        WIFI_TIMEOUT,
+        None,
+    );
+    #[cfg(not(voice_server))]
+    let joined = join.await;
+    #[cfg(voice_server)]
+    let joined = {
+        // Listen before Wi-Fi starts: an OK that woke us and stays down is a question,
+        // recorded while Wi-Fi joins. No other wake listens; OK held to its end wakes the
+        // device again right after, and is a question then.
+        let by_ok = started_by == Wake::Button;
+        let buffers = by_ok.then(|| voice::Buffers::new(p.PSRAM)).flatten();
+        let mut upload_tx = None;
+        if let Some(b) = buffers {
+            upload_tx = Some(b.upload_tx);
+            recorder::start_conversation(
+                recorder::Parts {
+                    i2c: p.I2C0,
+                    sda: p.GPIO47,
+                    scl: p.GPIO48,
+                    i2s: p.I2S0,
+                    dma: p.DMA_CH0,
+                    mclk: p.GPIO14,
+                    bclk: p.GPIO15,
+                    ws: p.GPIO38,
+                    dout: p.GPIO45,
+                    din: p.GPIO16,
+                    rail: p.GPIO42,
+                    amp: p.GPIO46,
+                },
+                b.recording,
+                true,
+                (p.GPIO39, p.GPIO18),
+                b.answer,
+                st.volume,
+            );
+        }
+        let join = core::pin::pin!(join);
+        let mut join = voice::Join::start(join).await;
+        if let Some(tx) = upload_tx
+            && voice::asked(&mut join, &ok).await
+        {
+            info!("OK held: a question");
+            let battery = battery_text(st.battery_mv);
+            voice::session(join, (p.SHA, p.RSA, p.AES), tx, &battery, &mut led).await;
+            st.volume = recorder::volume();
+            // After networking, as below.
+            st.battery_mv = Battery::new(p.ADC1, p.GPIO4).read_mv().unwrap_or(0);
+            state::store(&st);
+            let mut rail = Output::new(p.GPIO6, Level::Low, OutputConfig::default());
+            power::hold_through_sleep(&mut rail);
+            led.set_high(); // off
+            // A refresh that is due by now happens in the timer wake right after.
+            let sleep_ms = sleep_rest_ms(
+                (st.refresh_at != 0).then_some(st.refresh_at),
+                power::rtc_time(&mut p.RTC_TIMER),
+                DUE_SLEEP_MS,
+                u64::from(MAX_SLEEP_S) * 1000,
+            );
+            info!("sleeping {} s until the planned refresh", sleep_ms / 1000);
+            power::deep_sleep(p.LPWR, &mut ok, Some(HalDuration::from_millis(sleep_ms)))
+        }
+        join.finish().await
+    };
+
+    led::show(Signal::Awake);
+
+    // Not taken before a question: the message is for the card.
     let crashed = crash::take();
     if let Some(msg) = &crashed {
         error!("previous run panicked: {msg}");
     }
-    let mut st = state::load();
     // Only a timer wake may reuse the ETag; OK, reset or power-on always redraw.
     let etag = if by_timer { st.etag() } else { None };
 
@@ -215,10 +318,9 @@ async fn main(spawner: Spawner) -> ! {
         ok: [false; 2],
     };
     let outcome = fetch_frame(
-        spawner,
-        p.WIFI,
+        joined,
         (p.SHA, p.RSA, p.AES),
-        (etag.as_deref(), &wake),
+        (etag.as_deref(), &wake, started_by),
         frame,
         &mut st,
         &mut report,
@@ -329,6 +431,9 @@ async fn main(spawner: Spawner) -> ! {
     led.set_high(); // off
     let sleep_s = sleep_s.clamp(MIN_SLEEP_S, MAX_SLEEP_S);
     info!("sleeping {sleep_s} s; OK wakes earlier");
+    // For a wake that only answers a question.
+    st.refresh_at = power::rtc_time(&mut p.RTC_TIMER).after_s(sleep_s);
+    state::store(&st);
     power::deep_sleep(
         p.LPWR,
         &mut ok,
@@ -342,31 +447,21 @@ enum Show {
     Nothing,
 }
 
-/// Join Wi-Fi and fetch the frame into `frame`. Fills `report` for the diagnostic card.
+/// Fetch the frame into `frame` once Wi-Fi has `joined`. Fills `report` for the diagnostic card.
 async fn fetch_frame(
-    spawner: Spawner,
-    wifi_periph: esp_hal::peripherals::WIFI<'static>,
+    joined: Result<wifi::Link, wifi::WifiError>,
     (sha, rsa, aes): (
         esp_hal::peripherals::SHA<'static>,
         esp_hal::peripherals::RSA<'static>,
         esp_hal::peripherals::AES<'static>,
     ),
-    // The ETag to send, and how this wake came about (`X-Wake`).
-    (etag, wake): (Option<&str>, &str),
+    // The ETag to send, and how this wake came about (`X-Wake`, and for `X-Net`).
+    (etag, wake, started_by): (Option<&str>, &str, Wake),
     frame: &mut QuadFrame,
     st: &mut state::State,
     r: &mut Report,
 ) -> Outcome {
-    let link = match wifi::connect(
-        spawner,
-        wifi_periph,
-        WIFI_SSID,
-        WIFI_PASSWORD,
-        WIFI_TIMEOUT,
-        None,
-    )
-    .await
-    {
+    let link = match joined {
         Ok(link) => link,
         Err(wifi::WifiError::Associate(sv)) => {
             let _ = write!(r.wifi, "Wi-Fi {WIFI_SSID}: no join x{}", sv.attempts);
@@ -432,22 +527,22 @@ async fn fetch_frame(
     // function, after the TLS session is closed.
     let _hooks = unsafe { queue.hook() };
 
-    let mut battery: heapless::String<10> = heapless::String::new();
-    if st.battery_mv != 0 {
-        let _ = write!(battery, "{}", st.battery_mv);
-    }
+    let battery = battery_text(st.battery_mv);
     let display = st.display.clone();
-    // Room for all five headers below; build.rs sizes the request for the same set.
-    let mut headers: heapless::Vec<(&str, &str), 5> = heapless::Vec::new();
+    let net = join_report(&link, started_by);
+    info!("wifi: {net}");
+    // Room for all six headers below; build.rs sizes the request for the same set.
+    let mut headers: heapless::Vec<(&str, &str), 6> = heapless::Vec::new();
     let mut add = |name, value| {
         headers
             .push((name, value))
-            .expect("headers: capacity 5 covers every header");
+            .expect("headers: capacity 6 covers every header");
     };
     if !FRAME_KEY.is_empty() {
         add("Authorization", FRAME_AUTH);
     }
     add("X-Wake", wake);
+    add("X-Net", &net);
     if !battery.is_empty() {
         add("X-Battery-mV", battery.as_str());
     }
@@ -511,6 +606,39 @@ async fn fetch_frame(
             Outcome::Failed
         }
     }
+}
+
+/// `X-Net`: how the join went, and how well the access point is heard.
+fn join_report(link: &wifi::Link, wake: Wake) -> heapless::String<NET_MAX> {
+    let heap = esp_alloc::HEAP.stats();
+    #[cfg(voice_server)]
+    let recorder: Recorder = recorder::recorder();
+    #[cfg(not(voice_server))]
+    let recorder = Recorder::Absent;
+    JoinReport {
+        associate_ms: link.associate_ms,
+        dhcp_ms: link.dhcp_ms,
+        channel: link.channel,
+        rssi: link.rssi.unwrap_or(0),
+        hint: link.hint,
+        attempts: link.attempts,
+        last_reason: link.last_reason,
+        heap_min_kib: heap.size.saturating_sub(heap.max_usage) / 1024,
+        wake,
+        recorder,
+        tx: counting::tx_frames(),
+        rx: counting::rx_frames(),
+    }
+    .header()
+}
+
+/// `X-Battery-mV`; empty without a reading.
+fn battery_text(mv: u32) -> heapless::String<10> {
+    let mut text = heapless::String::new();
+    if mv != 0 {
+        let _ = write!(text, "{mv}");
+    }
+    text
 }
 
 /// Milliseconds shown as seconds with one decimal.

@@ -7,19 +7,21 @@
 use core::fmt::Write as _;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, with_timeout};
 use esp_hal::peripherals::{AES, RSA, SHA, WIFI};
 use esp_hal::rng::Trng;
+use esp_radio::wifi::WifiController;
 use log::info;
 use mbedtls_rs::Tls;
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use static_cell::StaticCell;
+use zectrix_net::exchange::Buffer;
 use zectrix_net::http::Method;
 use zectrix_net::report::{JoinReport, NET_MAX, Wake};
 use zectrix_net::{counting, https, wifi};
 use zectrix_screen::{Layout, view::Label};
-use zectrix_voice::{Base64Pcm, Next, Stage, Watchdog, after_failure, status_message};
+use zectrix_voice::upload::{self, Failure, Question};
+use zectrix_voice::{Next, status_message};
 
 // Set by build.rs from the environment or `.env`.
 const WIFI_SSID: &str = env!("WIFI_SSID");
@@ -59,9 +61,6 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tries per fetch, as long as the request was not sent.
 const ATTEMPTS: u32 = 3;
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// The server is silent while it works on an answer; the socket must outlast the
-/// watchdog's limit (`zectrix_voice::flow::ANSWER_MS`).
-const VOICE_QUIET: Duration = Duration::from_millis(zectrix_voice::flow::ANSWER_MS + 10_000);
 
 // The access point of the last wake, kept in RTC fast memory through deep sleep
 // (arbitrary after power-up: `HINT_MAGIC` tells a real one apart).
@@ -150,7 +149,7 @@ pub struct Fetched {
 
 pub struct Net {
     stack: embassy_net::Stack<'static>,
-    controller: &'static mut esp_radio::wifi::WifiController<'static>,
+    controller: &'static mut WifiController<'static>,
     tls: Tls<'static>,
     _hooks: EspHooksGuard<'static>,
     /// Where the server was last reached, for when DNS does not answer.
@@ -227,7 +226,7 @@ impl Net {
                 Ok(Err(e)) => reason(format_args!("fetch: {e:?}")),
                 Err(_) => reason(format_args!("fetch: timeout")),
             };
-            self.diagnose(t, rx0);
+            diagnose(&mut self.detail, self.controller, t, rx0);
             // Only while nothing was sent: a press must never act twice.
             if attempt == ATTEMPTS || !https::phase().before_request() {
                 return Err(why);
@@ -299,59 +298,49 @@ impl Net {
         let _ = headers.push(("Content-Type", "text/plain"));
         let t = Instant::now();
         let rx0 = zectrix_net::counting::rx_frames();
-        let mut attempt = 1;
-        let resp = loop {
-            let ep = https::Endpoint {
-                host: SCREEN_HOST,
-                port: SCREEN_PORT,
-                path: VOICE_PATH,
-                ca_pem: SCREEN_CA_PEM,
-                known_ip: self.server_ip,
+        let server = https::Endpoint {
+            host: SCREEN_HOST,
+            port: SCREEN_PORT,
+            path: VOICE_PATH,
+            ca_pem: SCREEN_CA_PEM,
+            known_ip: self.server_ip,
+        };
+        let mut why = Label::new();
+        let (detail, server_ip) = (&mut self.detail, &mut self.server_ip);
+        let mut failed = |controller: &WifiController<'static>, failure: &Failure, attempt| {
+            why = match failure {
+                Some(e) => reason(format_args!("voice: {e:?}")),
+                None => reason(format_args!("voice: timeout")),
             };
-            let mut question = Base64Pcm::new(frames, slot);
-            let upload = https::Upload {
-                body: &mut question,
-                tx: &mut *tx,
-                quiet: VOICE_QUIET,
-            };
-            let overdue = async {
-                let mut watchdog = Watchdog::new(t_ms());
-                while !watchdog.expired(Stage::from(https::phase()), t_ms()) {
-                    Timer::after_millis(200).await;
-                }
-            };
-            let send = https::send_body(
-                Method::Post,
-                self.stack,
-                self.tls.reference(),
-                ep,
-                &headers,
-                upload,
-                &mut *body,
-            );
-            let (why, timed_out) = match select(send, overdue).await {
-                Either::First(Ok(resp)) => break resp,
-                Either::First(Err(e)) => (reason(format_args!("voice: {e:?}")), false),
-                Either::Second(()) => (reason(format_args!("voice: timeout")), true),
-            };
-            self.diagnose(t, rx0);
-            let last_answer_after_ms = match after_failure(https::phase(), attempt, timed_out) {
-                Next::Retry => {
-                    attempt += 1;
-                    self.server_ip = None;
-                    log::warn!("{why}; attempt {attempt}");
-                    if wifi::reconnect(self.stack, self.controller, RECONNECT_TIMEOUT).await {
-                        continue;
-                    }
-                    None
-                }
-                Next::GiveUp => None,
-                Next::LastAnswer { wait_ms } => Some(wait_ms),
-            };
-            return Err(AskError {
-                why,
-                last_answer_after_ms,
-            });
+            diagnose(detail, controller, t, rx0);
+            log::warn!("{why} (attempt {attempt})");
+            if https::phase().before_request() {
+                *server_ip = None;
+            }
+        };
+        let asked = upload::ask(
+            self.stack,
+            self.controller,
+            self.tls.reference(),
+            server,
+            &headers,
+            Question { frames, slot },
+            tx,
+            &mut Buffer::new(&mut *body),
+            &mut failed,
+        )
+        .await;
+        let resp = match asked {
+            Ok(resp) => resp,
+            Err(next) => {
+                return Err(AskError {
+                    why,
+                    last_answer_after_ms: match next {
+                        Next::LastAnswer { wait_ms } => Some(wait_ms),
+                        Next::Retry | Next::GiveUp => None,
+                    },
+                });
+            }
         };
         self.detail.clear();
         self.server_ip = Some(resp.ip);
@@ -400,34 +389,30 @@ impl Net {
     pub async fn leave(&mut self) {
         wifi::leave(self.controller).await;
     }
-
-    /// Fill `detail` after a failure: the phase the fetch reached, response bytes, radio
-    /// frames received during it, and whether the station is still associated.
-    fn diagnose(&mut self, t: Instant, rx0: u32) {
-        self.detail.clear();
-        let frames = zectrix_net::counting::rx_frames().wrapping_sub(rx0);
-        let assoc = if self.controller.is_connected() {
-            "assoc"
-        } else {
-            "NOT assoc"
-        };
-        let rssi = self.controller.rssi().unwrap_or(0);
-        let _ = write!(
-            self.detail,
-            "{:?} {}B rx{} {}s {} {}dBm",
-            https::phase(),
-            https::received(),
-            frames,
-            t.elapsed().as_secs(),
-            assoc,
-            rssi
-        );
-        log::warn!("fetch failed: {}", self.detail);
-    }
 }
 
-fn t_ms() -> u64 {
-    Instant::now().as_millis()
+/// Fill `detail` after a failure: the phase the fetch reached, response bytes, radio
+/// frames received during it, and whether the station is still associated.
+fn diagnose(detail: &mut Label, controller: &WifiController<'static>, t: Instant, rx0: u32) {
+    detail.clear();
+    let frames = zectrix_net::counting::rx_frames().wrapping_sub(rx0);
+    let assoc = if controller.is_connected() {
+        "assoc"
+    } else {
+        "NOT assoc"
+    };
+    let rssi = controller.rssi().unwrap_or(0);
+    let _ = write!(
+        detail,
+        "{:?} {}B rx{} {}s {} {}dBm",
+        https::phase(),
+        https::received(),
+        frames,
+        t.elapsed().as_secs(),
+        assoc,
+        rssi
+    );
+    log::warn!("fetch failed: {detail}");
 }
 
 /// The headers of every request. Capacity: these three and `Content-Type`. build.rs checks
