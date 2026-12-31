@@ -127,6 +127,11 @@ const AUDIO_POLL: Duration = Duration::from_millis(5);
 const RAIL_SETTLE: Duration = Duration::from_millis(20);
 /// No microphone data for this long: a ring ran over (or dry) and the stream stopped.
 const STALL: Duration = Duration::from_millis(250);
+/// The same while a question is recorded: go on quickly, because speech is being lost. The
+/// microphone's data comes in pieces of 16 ms at most.
+const GAP: Duration = Duration::from_millis(60);
+/// So many gaps in one recording mean that the audio path does not work.
+const MAX_GAPS: u32 = 20;
 /// Longest wait for the radio's calibration before the audio rail goes on.
 const RADIO_WAIT: Duration = Duration::from_millis(1_000);
 /// Longest wait for the end beep to leave the speaker.
@@ -625,26 +630,30 @@ impl Recorder {
         power.set_speaker(true);
         out.queue(beeps::RECORD);
         let mut take = Take::new(skip);
-        let mut early_stalls = 0;
+        let mut gaps = 0;
         let mut last_rx = Instant::now();
         info!("recording");
         loop {
             sleep(AUDIO_POLL);
             if drain(streams, |f| take.push(buffer, f)) > 0 {
                 last_rx = Instant::now();
-            } else if last_rx.elapsed() > STALL {
-                error!("I2S stalled after {} frames", take.len());
-                early_stalls += 1;
-                if !take.is_empty() || early_stalls > 3 {
+            } else if last_rx.elapsed() > GAP {
+                // Joining Wi-Fi can keep this thread waiting for longer than the rings last,
+                // and then the stream stops for good.
+                gaps += 1;
+                warn!("I2S stopped after {} frames, gap {gaps}", take.len());
+                if gaps > MAX_GAPS {
                     return Err(Fault::Stalled);
                 }
-                // Still in the beep, so nobody has spoken: start over. The radio's
-                // calibration after a wake can hold everything up for this long.
                 streams.restart();
-                *out = Playout::new();
-                power.set_speaker(true);
-                out.queue(beeps::RECORD);
-                take = Take::new(skip);
+                if take.is_empty() {
+                    // Still in the beep, so nobody has spoken: start over.
+                    *out = Playout::new();
+                    power.set_speaker(true);
+                    out.queue(beeps::RECORD);
+                    take = Take::new(skip);
+                }
+                // Otherwise go on: a short gap is better than a lost question.
                 last_rx = Instant::now();
             }
             feed(streams, out);
