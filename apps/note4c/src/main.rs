@@ -12,7 +12,7 @@
 //!   15 minutes once; after that the server's schedule applies again, to spare a weak
 //!   battery.
 //! - Each request tells the server how the device is doing (see docs/FRAME_PROTOCOL.md):
-//!   `X-Wake`, the previous wake's `X-Battery-mV` and the last refresh's `X-Last-Display`.
+//!   `X-Wake`, `X-Net`, the previous wake's `X-Battery-mV` and the last refresh's `X-Last-Display`.
 //! - Errors never replace the content with something that looks current: the panel keeps
 //!   the last frame and the device retries in 15 minutes. Only before the first frame, or
 //!   after [`FAILS_BEFORE_CARD`] failures in a row, it draws the diagnostic card instead.
@@ -68,7 +68,8 @@ use tinyrlibc as _;
 use zectrix_board::power::{self, Battery, PowerLatch};
 #[cfg(voice_server)]
 use zectrix_board::schedule::sleep_rest_ms;
-use zectrix_net::{https, wifi};
+use zectrix_net::report::{JoinReport, NET_MAX, Recorder, Wake};
+use zectrix_net::{counting, https, wifi};
 #[cfg(voice_server)]
 use zectrix_voice::recorder;
 
@@ -181,6 +182,13 @@ async fn main(spawner: Spawner) -> ! {
     let t0 = Instant::now();
     let cause = esp_hal::system::wakeup_cause();
     let by_timer = cause.contains(WakeupSource::Timer);
+    let started_by = if by_timer {
+        Wake::Timer
+    } else if cause.is_empty() {
+        Wake::Reset
+    } else {
+        Wake::Button
+    };
     let reset = esp_hal::system::reset_reason();
     info!(
         "NOTE4C firmware {} (reset {reset:?}, timer wake {by_timer})",
@@ -232,7 +240,7 @@ async fn main(spawner: Spawner) -> ! {
         // Listen before Wi-Fi starts: an OK that woke us and stays down is a question,
         // recorded while Wi-Fi joins. No other wake listens; OK held to its end wakes the
         // device again right after, and is a question then.
-        let by_ok = !cause.is_empty() && !by_timer;
+        let by_ok = started_by == Wake::Button;
         let buffers = by_ok.then(|| voice::Buffers::new(p.PSRAM)).flatten();
         let mut upload_tx = None;
         if let Some(b) = buffers {
@@ -306,7 +314,7 @@ async fn main(spawner: Spawner) -> ! {
     let outcome = fetch_frame(
         joined,
         (p.SHA, p.RSA, p.AES),
-        (etag.as_deref(), &wake),
+        (etag.as_deref(), &wake, started_by),
         frame,
         &mut st,
         &mut report,
@@ -441,8 +449,8 @@ async fn fetch_frame(
         esp_hal::peripherals::RSA<'static>,
         esp_hal::peripherals::AES<'static>,
     ),
-    // The ETag to send, and how this wake came about (`X-Wake`).
-    (etag, wake): (Option<&str>, &str),
+    // The ETag to send, and how this wake came about (`X-Wake`, and for `X-Net`).
+    (etag, wake, started_by): (Option<&str>, &str, Wake),
     frame: &mut QuadFrame,
     st: &mut state::State,
     r: &mut Report,
@@ -515,17 +523,20 @@ async fn fetch_frame(
 
     let battery = battery_text(st.battery_mv);
     let display = st.display.clone();
-    // Room for all five headers below; build.rs sizes the request for the same set.
-    let mut headers: heapless::Vec<(&str, &str), 5> = heapless::Vec::new();
+    let net = join_report(&link, started_by);
+    info!("wifi: {net}");
+    // Room for all six headers below; build.rs sizes the request for the same set.
+    let mut headers: heapless::Vec<(&str, &str), 6> = heapless::Vec::new();
     let mut add = |name, value| {
         headers
             .push((name, value))
-            .expect("headers: capacity 5 covers every header");
+            .expect("headers: capacity 6 covers every header");
     };
     if !FRAME_KEY.is_empty() {
         add("Authorization", FRAME_AUTH);
     }
     add("X-Wake", wake);
+    add("X-Net", &net);
     if !battery.is_empty() {
         add("X-Battery-mV", battery.as_str());
     }
@@ -589,6 +600,30 @@ async fn fetch_frame(
             Outcome::Failed
         }
     }
+}
+
+/// `X-Net`: how the join went, and how well the access point is heard.
+fn join_report(link: &wifi::Link, wake: Wake) -> heapless::String<NET_MAX> {
+    let heap = esp_alloc::HEAP.stats();
+    #[cfg(voice_server)]
+    let recorder: Recorder = recorder::recorder();
+    #[cfg(not(voice_server))]
+    let recorder = Recorder::Absent;
+    JoinReport {
+        associate_ms: link.associate_ms,
+        dhcp_ms: link.dhcp_ms,
+        channel: link.channel,
+        rssi: link.rssi.unwrap_or(0),
+        hint: link.hint,
+        attempts: link.attempts,
+        last_reason: link.last_reason,
+        heap_min_kib: heap.size.saturating_sub(heap.max_usage) / 1024,
+        wake,
+        recorder,
+        tx: counting::tx_frames(),
+        rx: counting::rx_frames(),
+    }
+    .header()
 }
 
 /// `X-Battery-mV`; empty without a reading.

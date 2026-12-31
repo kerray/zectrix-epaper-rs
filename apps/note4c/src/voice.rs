@@ -22,8 +22,8 @@ use log::{error, info, warn};
 use mbedtls_rs::Tls;
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use static_cell::StaticCell;
-use zectrix_net::report::{JoinReport, NET_MAX, Wake};
-use zectrix_net::{counting, https, wifi};
+use zectrix_net::report::{NET_MAX, Wake};
+use zectrix_net::{https, wifi};
 use zectrix_screen::Session;
 use zectrix_voice::recorder::{self, Cue, Fault, Recording};
 use zectrix_voice::reply::{self, MAX_ANSWER_BYTES};
@@ -179,22 +179,7 @@ pub type Crypto = (SHA<'static>, RSA<'static>, AES<'static>);
 
 impl Net {
     fn new(link: wifi::Link, (sha, rsa, aes): Crypto) -> Option<Self> {
-        let heap = esp_alloc::HEAP.stats();
-        let header = JoinReport {
-            associate_ms: link.associate_ms,
-            dhcp_ms: link.dhcp_ms,
-            channel: link.channel,
-            rssi: link.rssi.unwrap_or(0),
-            hint: link.hint,
-            attempts: link.attempts,
-            last_reason: link.last_reason,
-            heap_min_kib: heap.size.saturating_sub(heap.max_usage) / 1024,
-            wake: Wake::Button,
-            recorder: recorder::recorder(),
-            tx: counting::tx_frames(),
-            rx: counting::rx_frames(),
-        }
-        .header();
+        let header = crate::join_report(&link, Wake::Button);
         info!("wifi: {header}");
         // The running radio is the entropy source (no ADC TrngSource, see wifi::connect).
         let trng = Trng::try_new().ok()?;

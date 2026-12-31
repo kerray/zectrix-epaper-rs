@@ -58,14 +58,16 @@ fn config() {
     // The longest request the firmware can send with this host, path and key.
     let auth = format!("Bearer {key}");
     let filler = |n: usize| "x".repeat(n);
-    let (wake, battery, display, etag) = (
+    let (wake, net, battery, display, etag) = (
         filler(WAKE_MAX),
+        filler(zectrix_net::report::NET_MAX),
         filler(BATTERY_MAX),
         filler(DISPLAY_MAX),
         filler(http::ETAG_MAX),
     );
     let mut headers = vec![
         ("X-Wake", wake.as_str()),
+        ("X-Net", net.as_str()),
         ("X-Battery-mV", battery.as_str()),
         ("X-Last-Display", display.as_str()),
         ("If-None-Match", etag.as_str()),

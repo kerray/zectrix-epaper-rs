@@ -19,6 +19,7 @@ Accept-Encoding: identity
 Connection: close
 Authorization: Bearer <FRAME_KEY>         (only when FRAME_KEY is set)
 X-Wake: Timer Some(CoreDeepSleep)
+X-Net: join 812 ip 100 ch6 -50dBm a1 m130 wT0 f2/3
 X-Battery-mV: 3912                         (absent after power-on or without a reading)
 X-Last-Display: frame ok 19.4s             (absent after power-on)
 If-None-Match: "<etag of the frame shown>" (absent after a press of OK or a failed refresh)
@@ -36,6 +37,7 @@ If-None-Match: "<etag of the frame shown>" (absent after a press of OK or a fail
   | Header | Example | Meaning |
   | --- | --- | --- |
   | `X-Wake` | `Timer Some(CoreDeepSleep)` | wake-up sources (`Timer` = scheduled, `Gpio` = OK button, `none` = reset or power-on), then the chip's reset reason |
+  | `X-Net` | `join 812 ip 100 ch6 -50dBm a1 m130 wT0 f2/3` | how this wake's Wi-Fi join went and the signal strength ([INTERACTIVE.md](INTERACTIVE.md), "Device report") |
   | `X-Battery-mV` | `3912` | battery voltage measured on the previous wake |
   | `X-Last-Display` | `frame ok 19.4s`, `frame BusyTimeout(Refresh) 120.0s` | result of the last panel refresh (`frame` or the diagnostic `card`) and how long it took |
 
