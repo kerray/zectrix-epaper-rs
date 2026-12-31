@@ -4,9 +4,12 @@ Hold OK, speak after the beep, release: the answer comes from the speaker. The f
 panel needs 10–25 s for a refresh, so it is not used at all. The frame client
 ([FRAME_PROTOCOL.md](FRAME_PROTOCOL.md)) works as before.
 
-Built into `apps/note4c` when `VOICE_URL` is set (README, "Configuration"). **Not yet tried on
-a NOTE4C.** The recorder and the upload are the ones that run on the NOTE4
-([INTERACTIVE.md](INTERACTIVE.md), "Push-to-talk"); playing an answer is new.
+Built into `apps/note4c` when `VOICE_URL` is set (README, "Configuration"). Tried on a
+NOTE4C: questions, spoken answers and follow-up questions work. The recorder and the upload
+are the ones that run on the NOTE4 ([INTERACTIVE.md](INTERACTIVE.md), "Push-to-talk").
+
+If a question never arrives, try another place first: next to a computer the Wi-Fi was found
+to lose most of its packets, or to see no access point at all, even with a strong signal.
 
 ## Buttons
 
