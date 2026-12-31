@@ -22,6 +22,7 @@ use log::{error, info, warn};
 use mbedtls_rs::Tls;
 use mbedtls_rs::sys::hook::backend::esp::{EspAccel, EspAccelQueue, EspHooksGuard};
 use static_cell::StaticCell;
+use zectrix_board::led::Signal;
 use zectrix_net::report::{NET_MAX, Wake};
 use zectrix_net::{https, wifi};
 use zectrix_screen::Session;
@@ -29,6 +30,8 @@ use zectrix_voice::recorder::{self, Cue, Fault, Recording};
 use zectrix_voice::reply::{self, MAX_ANSWER_BYTES};
 use zectrix_voice::upload::{self, Failure, Question};
 use zectrix_voice::{MAX_FRAMES, MIN_FRAMES, Reply};
+
+use crate::led;
 
 const VOICE_KEY: &str = env!("VOICE_KEY");
 const VOICE_AUTH: &str = concat!("Bearer ", env!("VOICE_KEY"));
@@ -135,6 +138,7 @@ impl<'a, F: Future<Output = Joined>> Join<'a, F> {
     fn done(&mut self, output: Joined) {
         self.running = false;
         self.failed = output.is_err();
+        led::show(Signal::Awake);
         self.output = Some(output);
     }
 
@@ -298,7 +302,12 @@ pub async fn session<F: Future<Output = Joined>>(
                         net = Net::new(link, crypto);
                     }
                     let reply = match &mut net {
-                        Some(net) => net.ask(&rec, upload_tx, battery).await,
+                        Some(net) => {
+                            led::show(Signal::Waiting);
+                            let reply = net.ask(&rec, upload_tx, battery).await;
+                            led::show(Signal::Awake);
+                            reply
+                        }
                         None => Some(Reply::Refused),
                     };
                     // The next question may start.

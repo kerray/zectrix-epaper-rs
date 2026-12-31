@@ -10,6 +10,7 @@
 
 pub mod audio;
 pub mod battery;
+pub mod led;
 pub mod pins;
 pub mod schedule;
 

@@ -294,6 +294,11 @@ pub fn recording() -> bool {
     STATE.load(Ordering::Acquire) == RECORDING
 }
 
+/// An answer plays, or is about to.
+pub fn playing() -> bool {
+    PLAYING.load(Ordering::Acquire)
+}
+
 /// End the recording and throw it away.
 pub fn cancel() {
     CANCEL.store(true, Ordering::Release);

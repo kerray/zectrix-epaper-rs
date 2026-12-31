@@ -40,6 +40,15 @@ records then.
 | falling buzz, twice | unknown: the connection was lost or timed out after sending, or the answer was cut or damaged. It may have been done |
 | two notes and a higher one | no speech: the server handled the question but could not make speech. It does not say that something was done, or that the question was understood |
 
+The green LED tells the same silently (every wake, also without a question):
+
+| LED | Meaning |
+| --- | --- |
+| slow, even blinking | looking for Wi-Fi |
+| fast blinking | recording |
+| two short flashes, pause | waiting for the answer |
+| on | awake: an answer plays, a frame is fetched or drawn, or ready for another question |
+
 If the codec does not answer there is no sound; the LED then blinks fast for a second.
 
 ## The refresh plan

@@ -65,6 +65,7 @@ use mbedtls_rs::sys::hook::backend::esp::EspAccel;
 use ssd2683::{NATIVE_FRAME_BYTES, Panel, QuadColor, QuadFrame, Ssd2683};
 use static_cell::{ConstStaticCell, StaticCell};
 use tinyrlibc as _;
+use zectrix_board::led::Signal;
 use zectrix_board::power::{self, Battery, PowerLatch};
 #[cfg(voice_server)]
 use zectrix_board::schedule::sleep_rest_ms;
@@ -74,6 +75,7 @@ use zectrix_net::{counting, https, wifi};
 use zectrix_voice::recorder;
 
 mod crash;
+mod led;
 mod state;
 #[cfg(voice_server)]
 mod voice;
@@ -225,6 +227,8 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     let mut st = state::load();
+    led::start(spawner);
+    led::show(Signal::Joining);
     let join = wifi::connect(
         spawner,
         p.WIFI,
@@ -294,6 +298,8 @@ async fn main(spawner: Spawner) -> ! {
         }
         join.finish().await
     };
+
+    led::show(Signal::Awake);
 
     // Not taken before a question: the message is for the card.
     let crashed = crash::take();
